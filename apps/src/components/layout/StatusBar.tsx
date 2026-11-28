@@ -1,12 +1,22 @@
+import { PanelBottom } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { HealthStatus, OpenCodeHealthStatus } from "@/lib/chatApi";
 import type { AssistantMode } from "@/components/kokonutui/split-nav";
+
+export interface IdeTelemetry {
+  activeWorkspaceName: string | null;
+  cursorPosition: { line: number; column: number } | null;
+  language: string | null;
+  isPanelOpen: boolean;
+  onTogglePanel: () => void;
+}
 
 interface StatusBarProps {
   activeMode: AssistantMode;
   brainHealth: HealthStatus | null;
   openCodeHealth: OpenCodeHealthStatus | null;
   onOpenSettings: () => void;
+  ideTelemetry?: IdeTelemetry;
 }
 
 export function StatusBar({
@@ -14,9 +24,11 @@ export function StatusBar({
   brainHealth,
   openCodeHealth,
   onOpenSettings,
+  ideTelemetry,
 }: StatusBarProps) {
   const brainOk = brainHealth?.healthy === true;
   const openCodeOk = openCodeHealth?.healthy === true;
+  const isDev = activeMode === "developer";
 
   return (
     <footer className="flex h-[24px] shrink-0 select-none items-center justify-between border-t border-white/[0.06] bg-chrome px-3 font-mono text-[11px] text-muted-foreground">
@@ -50,16 +62,46 @@ export function StatusBar({
           />
           <span>OpenCode :4096</span>
         </button>
+
+        {isDev && ideTelemetry?.activeWorkspaceName && (
+          <span className="hidden sm:inline text-zinc-300">
+            {ideTelemetry.activeWorkspaceName}
+          </span>
+        )}
+
+        {isDev && ideTelemetry && (
+          <button
+            type="button"
+            onClick={ideTelemetry.onTogglePanel}
+            className={cn(
+              "inline-flex items-center gap-1 transition-colors hover:text-zinc-100 cursor-pointer",
+              ideTelemetry.isPanelOpen ? "text-zinc-200" : "text-zinc-400"
+            )}
+            title="Toggle Bottom Panel (Ctrl+`)"
+          >
+            <PanelBottom className="h-3 w-3" />
+            <span>Panel</span>
+          </button>
+        )}
       </div>
 
       <div className="flex items-center gap-3">
-        <span className="hidden sm:inline">SQLite WAL · Local</span>
+        {isDev && ideTelemetry?.cursorPosition ? (
+          <>
+            <span>
+              Ln {ideTelemetry.cursorPosition.line}, Col{" "}
+              {ideTelemetry.cursorPosition.column}
+            </span>
+            <span>UTF-8</span>
+            {ideTelemetry.language && <span>{ideTelemetry.language}</span>}
+          </>
+        ) : (
+          <span className="hidden sm:inline">SQLite WAL · Local</span>
+        )}
         <span
           className={cn(
             "uppercase tracking-wider text-[10px]",
-            activeMode === "developer"
-              ? "text-emerald-400"
-              : "text-sky-400"
+            isDev ? "text-emerald-400" : "text-sky-400"
           )}
         >
           {activeMode}

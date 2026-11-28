@@ -297,3 +297,126 @@ export async function respondDeveloperPermission(
   });
 }
 
+// -------------------------------------------------------------
+// Workspace Filesystem Bridge (Phase 1 Monaco IDE)
+// -------------------------------------------------------------
+
+export interface FileNode {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  extension: string | null;
+}
+
+export async function readDirTree(
+  workspaceRoot: string,
+  dirPath: string
+): Promise<FileNode[]> {
+  return await invoke<FileNode[]>("read_dir_tree", {
+    workspaceRoot,
+    dirPath,
+  });
+}
+
+export async function readFileContent(
+  workspaceRoot: string,
+  filePath: string
+): Promise<string> {
+  return await invoke<string>("read_file_content", {
+    workspaceRoot,
+    filePath,
+  });
+}
+
+export async function writeFileContent(
+  workspaceRoot: string,
+  filePath: string,
+  content: string
+): Promise<void> {
+  return await invoke<void>("write_file_content", {
+    workspaceRoot,
+    filePath,
+    content,
+  });
+}
+
+export async function createFsEntry(
+  workspaceRoot: string,
+  targetPath: string,
+  isDir: boolean
+): Promise<void> {
+  return await invoke<void>("create_fs_entry", {
+    workspaceRoot,
+    targetPath,
+    isDir,
+  });
+}
+
+export async function renameFsEntry(
+  workspaceRoot: string,
+  oldPath: string,
+  newPath: string
+): Promise<void> {
+  return await invoke<void>("rename_fs_entry", {
+    workspaceRoot,
+    oldPath,
+    newPath,
+  });
+}
+
+export async function deleteFsEntry(
+  workspaceRoot: string,
+  targetPath: string
+): Promise<void> {
+  return await invoke<void>("delete_fs_entry", {
+    workspaceRoot,
+    targetPath,
+  });
+}
+
+// -------------------------------------------------------------
+// Interactive PTY Terminal Bridge (Phase 2)
+// -------------------------------------------------------------
+
+export async function spawnTerminalSession(
+  sessionId: string,
+  cwd: string,
+  cols: number,
+  rows: number
+): Promise<void> {
+  return await invoke<void>("spawn_terminal_session", {
+    sessionId,
+    cwd,
+    cols,
+    rows,
+  });
+}
+
+export async function writeTerminalInput(
+  sessionId: string,
+  data: string
+): Promise<void> {
+  return await invoke<void>("write_terminal_input", {
+    sessionId,
+    data,
+  });
+}
+
+export async function resizeTerminalSession(
+  sessionId: string,
+  cols: number,
+  rows: number
+): Promise<void> {
+  return await invoke<void>("resize_terminal_session", {
+    sessionId,
+    cols,
+    rows,
+  });
+}
+
+export async function killTerminalSession(sessionId: string): Promise<void> {
+  return await invoke<void>("kill_terminal_session", {
+    sessionId,
+  });
+}
+

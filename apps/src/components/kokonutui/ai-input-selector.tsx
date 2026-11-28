@@ -44,6 +44,8 @@ interface AIInputSelectorProps {
   onFocusChange?: (focused: boolean) => void;
   focusSignal?: number;
   showMicPlaceholder?: boolean;
+  isRecording?: boolean;
+  onMicClick?: () => void;
   obsidianSurface?: boolean;
   developerPill?: boolean;
   onRefreshModels?: () => void;
@@ -72,6 +74,8 @@ export function AIInputSelector({
   onFocusChange,
   focusSignal,
   showMicPlaceholder = false,
+  isRecording = false,
+  onMicClick,
   obsidianSurface = false,
   developerPill = false,
   onRefreshModels,
@@ -347,9 +351,23 @@ export function AIInputSelector({
                 {showMicPlaceholder && (
                   <button
                     type="button"
-                    disabled
-                    title="Voice interaction — Phase 3"
-                    className="inline-flex h-7 w-7 items-center justify-center rounded-full text-zinc-400/70 transition-colors hover:text-white cursor-not-allowed"
+                    disabled={!onMicClick}
+                    onClick={onMicClick}
+                    title={
+                      onMicClick
+                        ? isRecording
+                          ? "Stop voice listening"
+                          : "Start voice listening"
+                        : "Voice interaction — Phase 3"
+                    }
+                    className={cn(
+                      "inline-flex h-7 w-7 items-center justify-center rounded-full transition-colors",
+                      onMicClick
+                        ? isRecording
+                          ? "bg-sky-500/20 text-sky-400 hover:bg-sky-500/30 cursor-pointer"
+                          : "text-zinc-400 hover:bg-white/[0.06] hover:text-white cursor-pointer"
+                        : "text-zinc-400/70 hover:text-white cursor-not-allowed"
+                    )}
                   >
                     <Mic className="h-4 w-4" />
                   </button>

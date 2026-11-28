@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
 from api.dependencies.auth import require_local_auth
 from core.gateway import ChatRequest, gateway
-from core.persona import prepare_messages_with_persona
+from core.persona import MOOD_TAG_PATTERN, classify_mood, prepare_messages_with_persona
 from core import memory
 
 router = APIRouter(tags=["Chat"])
@@ -14,14 +14,44 @@ async def event_generator(request: ChatRequest) -> AsyncIterator[str]:
     """Formats StreamChunk items into Server-Sent Events (SSE) and persists assistant responses."""
     collected_tokens: list[str] = []
     saw_successful_done = False
+    user_msgs = [m for m in request.messages if m.role == "user"]
+    last_user_prompt = user_msgs[-1].content if user_msgs else ""
+    prefix_buffer = ""
+    prefix_resolved = False
 
     try:
         provider = gateway.get_provider_for_model(request.model)
         async for chunk in provider.stream_chat(request):
-            if chunk.delta:
-                collected_tokens.append(chunk.delta)
+            out_delta = chunk.delta
 
-            data = json.dumps({"delta": chunk.delta, "done": chunk.done})
+            if not prefix_resolved:
+                if out_delta:
+                    prefix_buffer += out_delta
+
+                # Wait until we have enough characters to check for [mood:...] or stream ends
+                stripped_start = prefix_buffer.lstrip()
+                should_flush = chunk.done or (
+                    len(stripped_start) >= 20
+                    or (len(stripped_start) > 0 and not stripped_start.startswith("["))
+                    or ("]" in stripped_start)
+                )
+
+                if should_flush:
+                    prefix_resolved = True
+                    if not MOOD_TAG_PATTERN.match(stripped_start):
+                        detected = classify_mood(last_user_prompt, prefix_buffer)
+                        out_delta = f"[mood:{detected}] {prefix_buffer}"
+                    else:
+                        out_delta = prefix_buffer
+                else:
+                    if not chunk.done:
+                        continue
+                    out_delta = prefix_buffer
+
+            if out_delta:
+                collected_tokens.append(out_delta)
+
+            data = json.dumps({"delta": out_delta, "done": chunk.done})
             yield f"data: {data}\n\n"
 
             if chunk.done:
@@ -33,7 +63,8 @@ async def event_generator(request: ChatRequest) -> AsyncIterator[str]:
 
         # Requirement: Persist assistant message ONLY after successful generation
         if saw_successful_done and request.conversation_id:
-            full_assistant_reply = "".join(collected_tokens).strip()
+            raw_reply = "".join(collected_tokens).strip()
+            full_assistant_reply = MOOD_TAG_PATTERN.sub("", raw_reply).strip()
             if full_assistant_reply:
                 memory.save_message(
                     conv_id=request.conversation_id,

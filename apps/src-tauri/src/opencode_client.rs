@@ -314,10 +314,14 @@ impl OpenCodeClient {
             .build()
             .map_err(|e| format!("Failed to create streaming client: {}", e))?;
 
-        let url = format!("{}/event", self.base_url);
-        let resp = streaming_client
+        let url = format!("{}/global/event", self.base_url);
+        let mut req = streaming_client
             .get(&url)
-            .basic_auth("opencode", Some(&self.auth_password))
+            .basic_auth("opencode", Some(&self.auth_password));
+        if let Some(dir) = directory {
+            req = req.header("x-opencode-directory", urlencoding_encode(dir));
+        }
+        let resp = req
             .send()
             .await
             .map_err(|e| format!("Failed to connect to OpenCode event stream: {}", e))?;
@@ -390,8 +394,18 @@ impl OpenCodeClient {
 
                         if line.starts_with("data: ") {
                             let json_str = line[6..].trim();
-                            if let Ok(event) = serde_json::from_str::<RawOpenCodeEvent>(json_str) {
-                                match event.event_type.as_str() {
+                            let parsed: serde_json::Value =
+                                match serde_json::from_str(json_str) {
+                                    Ok(v) => v,
+                                    Err(_) => continue,
+                                };
+                            let event_obj = parsed.get("payload").unwrap_or(&parsed);
+                            let event: RawOpenCodeEvent =
+                                match serde_json::from_value(event_obj.clone()) {
+                                    Ok(e) => e,
+                                    Err(_) => continue,
+                                };
+                            match event.event_type.as_str() {
                                     "plugin.added" => {
                                         let started = plugin_load_started.get_or_insert_with(std::time::Instant::now);
                                         let status_msg = if started.elapsed() > std::time::Duration::from_secs(5) {
@@ -497,8 +511,10 @@ impl OpenCodeClient {
                                             }
                                         }
                                     }
-                                    "permission.updated" => {
-                                        if let Ok(perm) = serde_json::from_value::<PermissionRequest>(event.properties.clone()) {
+                                    "permission.updated" | "permission.asked" => {
+                                        if let Ok(perm) =
+                                            serde_json::from_value::<PermissionRequest>(event.properties.clone())
+                                        {
                                             if perm.session_id == target_session_id {
                                                 let _ = channel.send(DeveloperStreamEvent::PermissionRequested {
                                                     session_id: target_session_id.to_string(),
@@ -508,6 +524,12 @@ impl OpenCodeClient {
                                         }
                                     }
                                     // Authoritative completion event in OpenCode 1.19.5
+                                    "question.asked" => {
+                                        let _ = channel.send(DeveloperStreamEvent::Status {
+                                            session_id: target_session_id.to_string(),
+                                            status: "OpenCode is asking a question...".to_string(),
+                                        });
+                                    }
                                     "session.idle" => {
                                         let sid = event
                                             .properties
@@ -622,7 +644,6 @@ impl OpenCodeClient {
                                 }
                             }
                         }
-                    }
                 }
                 Err(e) => {
                     let err = format!("SSE stream error: {}", e);
@@ -656,6 +677,7 @@ impl OpenCodeClient {
         });
         Ok(())
     }
+
 }
 
 /// Helper function to URL-encode directory parameter

@@ -1,52 +1,52 @@
-import { useState, useEffect, useRef, useCallback, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
-  ArrowRight,
+  AlertCircle,
+  ArrowUp,
+  AtSign,
   Bug,
-  ChevronDown,
-  ChevronRight,
+  Files,
   FolderGit2,
-  FolderOpen,
+  GitBranch,
   Layers,
+  MessageSquare,
+  PanelRight,
+  Paperclip,
   Plus,
+  Power,
+  RefreshCw,
+  Search,
+  Square,
   Terminal,
   X,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { MarkdownRenderer } from "@/components/chat/MarkdownRenderer";
 import {
-  AIInputSelector,
   type AttachedContextItem,
-  type SlashCommandOption,
 } from "@/components/kokonutui/ai-input-selector";
-import type {
-  ModelOption as KokonutModelOption,
-  ModelSelection,
+import AIModelSelector, {
+  type ModelOption as KokonutModelOption,
+  type ModelSelection,
 } from "@/components/kokonutui/ai-model-selector";
-import type { ContextSegment } from "@/components/kokonutui/ai-context-meter";
+import AIContextMeter, { type ContextSegment } from "@/components/kokonutui/ai-context-meter";
+import type { IdeTelemetry } from "@/components/layout/StatusBar";
 import {
   AIStateLoading,
   type AgentStep,
 } from "@/components/kokonutui/ai-state-loading";
-import AIToolCalls, {
-  type ToolCallItem,
-  type ToolCallState,
-} from "@/components/kokonutui/ai-tool-calls";
+import AIToolCalls, { type ToolCallItem, type ToolCallState } from "@/components/kokonutui/ai-tool-calls";
 import AICodeRun from "@/components/kokonutui/ai-code-run";
-import AIDiffReview, {
-  type FileChange,
-} from "@/components/kokonutui/ai-diff-review";
-import AIToolApproval, {
-  type ToolCall as ApprovalToolCall,
-} from "@/components/kokonutui/ai-tool-approval";
-import HoldButton from "@/components/kokonutui/hold-button";
+import AIDiffReview, { type FileChange } from "@/components/kokonutui/ai-diff-review";
+import AIToolApproval from "@/components/kokonutui/ai-tool-approval";
 import {
-  OpenCodeHealthStatus,
-  OpenCodeSession,
-  OpenCodeMessage,
-  OpenCodeTextPart,
-  OpenCodeToolPart,
-  PermissionRequest,
-  DeveloperStreamEvent,
+  type OpenCodeHealthStatus,
+  type OpenCodeSession,
+  type OpenCodeMessage,
+  type OpenCodeTextPart,
+  type OpenCodeToolPart,
+  type PermissionRequest,
+  type DeveloperStreamEvent,
   checkOpenCodeHealth,
   ensureOpenCodeStarted,
   stopOpenCode,
@@ -60,16 +60,22 @@ import {
   streamDeveloperPrompt,
   cancelDeveloperPrompt,
   respondDeveloperPermission,
+  readFileContent,
+  writeFileContent,
 } from "@/lib/chatApi";
+import {
+  IdeExplorerSidebar,
+  type ActivityView,
+} from "./IdeExplorerSidebar";
+import { IdeEditorPane, type OpenEditorTab } from "./IdeEditorPane";
+import { detectMonacoLanguage } from "./languageUtils";
 
-export interface DevModelConfig {
+export const DEV_MODEL_CONFIGS: Array<{
   id: string;
   providerId: string;
   modelId: string;
   name: string;
-}
-
-export const DEV_MODEL_CONFIGS: DevModelConfig[] = [
+}> = [
   {
     id: "ollama/gemma4:e2b",
     providerId: "ollama",
@@ -115,44 +121,19 @@ export const DEVELOPER_MODELS: KokonutModelOption[] = [
 ];
 
 const LOCAL_STORAGE_PROJECT_KEY = "leviathan_developer_project_dir";
+const LOCAL_STORAGE_RECENT_KEY = "leviathan_developer_recent_dirs";
 
-const DEV_QUICK_ACTIONS = [
-  {
-    title: "Inspect repository structure",
-    subtitle: "Map entrypoints, packages, and key modules",
-    prompt: "Inspect repository structure and summarize key modules",
-    icon: FolderGit2,
-  },
-  {
-    title: "Audit recent changes for bugs",
-    subtitle: "Check git status, diffs, and potential regressions",
-    prompt: "Check git status and recent changes for potential bugs",
-    icon: Bug,
-  },
-  {
-    title: "Explain architecture & data flow",
-    subtitle: "Trace how frontend, native bridge, and services connect",
-    prompt: "Explain the architecture and data flow in this project",
-    icon: Layers,
-  },
-];
-
-function mapToolState(raw?: string): ToolCallState {
-  switch (raw) {
+function mapToolState(status?: string): ToolCallState {
+  switch (status?.toLowerCase()) {
     case "completed":
     case "done":
-    case "output-available":
+    case "success":
       return "output-available";
     case "error":
     case "failed":
     case "output-error":
       return "output-error";
-    case "denied":
-    case "rejected":
-    case "output-denied":
-      return "output-denied";
     case "pending":
-    case "input-streaming":
       return "input-streaming";
     default:
       return "input-available";
@@ -160,59 +141,47 @@ function mapToolState(raw?: string): ToolCallState {
 }
 
 function isBashTool(name: string): boolean {
-  return /bash|shell|terminal|exec|run_command|cmd/i.test(name);
+  const n = name.toLowerCase();
+  return n.includes("bash") || n.includes("shell") || n.includes("exec") || n.includes("terminal");
 }
 
 function isEditTool(name: string): boolean {
-  return /edit|write|patch|replace|create_file/i.test(name);
+  const n = name.toLowerCase();
+  return n.includes("edit") || n.includes("write") || n.includes("patch") || n.includes("replace");
 }
 
-function isDestructivePermission(perm: PermissionRequest): boolean {
-  return /bash|shell|rm|delete|write|edit|exec|patch/i.test(
-    `${perm.type} ${perm.title}`
-  );
+function extractFilePathFromTool(tool: OpenCodeToolPart): string | null {
+  const inp = tool.state?.input as Record<string, unknown> | undefined;
+  const p =
+    (inp?.filePath as string) ||
+    (inp?.path as string) ||
+    (inp?.file as string) ||
+    "";
+  return p ? p : null;
 }
 
-function buildDiffFileFromTool(part: OpenCodeToolPart): FileChange | null {
-  const input = part.state?.input as Record<string, unknown> | undefined;
-  if (!input || typeof input !== "object") return null;
-
-  const filePath =
-    (typeof input.filePath === "string" && input.filePath) ||
-    (typeof input.path === "string" && input.path) ||
-    (typeof input.file === "string" && input.file);
+function buildDiffFileFromTool(tool: OpenCodeToolPart): FileChange | null {
+  const inp = tool.state?.input as Record<string, unknown> | undefined;
+  if (!inp) return null;
+  const filePath = extractFilePathFromTool(tool);
   if (!filePath) return null;
-
-  const oldStr =
-    typeof input.oldString === "string"
-      ? input.oldString
-      : typeof input.old_str === "string"
-        ? input.old_str
-        : "";
+  const oldStr = (inp.oldString as string) || (inp.old_str as string) || "";
   const newStr =
-    typeof input.newString === "string"
-      ? input.newString
-      : typeof input.new_str === "string"
-        ? input.new_str
-        : typeof input.content === "string"
-          ? input.content
-          : "";
-
+    (inp.newString as string) ||
+    (inp.new_str as string) ||
+    (inp.content as string) ||
+    "";
   if (!oldStr && !newStr) return null;
 
-  const lines = [
-    ...(oldStr
-      ? oldStr
-          .split("\n")
-          .slice(0, 12)
-          .map((t) => ({ type: "remove" as const, text: t }))
-      : []),
-    ...(newStr
-      ? newStr
-          .split("\n")
-          .slice(0, 16)
-          .map((t) => ({ type: "add" as const, text: t }))
-      : []),
+  const lines: FileChange["hunks"][number]["lines"] = [
+    ...oldStr
+      .split("\n")
+      .slice(0, 40)
+      .map((c) => ({ type: "remove" as const, text: c })),
+    ...newStr
+      .split("\n")
+      .slice(0, 60)
+      .map((c) => ({ type: "add" as const, text: c })),
   ];
 
   return {
@@ -220,6 +189,12 @@ function buildDiffFileFromTool(part: OpenCodeToolPart): FileChange | null {
     created: !oldStr && Boolean(newStr),
     hunks: [{ start: 1, lines }],
   };
+}
+
+interface OpenCodeLogEvent {
+  stream: string;
+  line: string;
+  ts: number;
 }
 
 interface DeveloperWorkspaceProps {
@@ -236,6 +211,7 @@ interface DeveloperWorkspaceProps {
     pendingPermission: PermissionRequest | null;
     sessionCount: number;
   }) => void;
+  onTelemetryChange?: (telemetry: IdeTelemetry) => void;
   registerActions?: (actions: {
     newSession: () => void;
     selectWorkspace: () => void;
@@ -245,12 +221,13 @@ interface DeveloperWorkspaceProps {
 
 export function DeveloperWorkspace({
   isActive = true,
-  sidebarOpen = true,
+  sidebarOpen: externalSidebarOpen = true,
   selectedModelKey: controlledModelKey,
   onSelectModelKey,
   onStreamingChange,
   onHealthChange,
   onInspectorStateChange,
+  onTelemetryChange,
   registerActions,
 }: DeveloperWorkspaceProps) {
   const hasBeenActivatedRef = useRef(false);
@@ -258,12 +235,40 @@ export function DeveloperWorkspace({
   const [projectDir, setProjectDir] = useState<string | null>(() => {
     return localStorage.getItem(LOCAL_STORAGE_PROJECT_KEY) || null;
   });
+  const [recentWorkspaces, setRecentWorkspaces] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(LOCAL_STORAGE_RECENT_KEY);
+      return raw ? (JSON.parse(raw) as string[]) : [];
+    } catch {
+      return [];
+    }
+  });
 
+  // 4-Zone IDE Layout State
+  const [activityView, setActivityView] = useState<ActivityView>("explorer");
+  const [leftSidebarOpen, setLeftSidebarOpen] = useState(externalSidebarOpen);
+  const [leftSidebarWidth, setLeftSidebarWidth] = useState(240);
+  const [agentPanelOpen, setAgentPanelOpen] = useState(true);
+  const [agentPanelWidth, setAgentPanelWidth] = useState(380);
+  const [bottomPanelOpen, setBottomPanelOpen] = useState(false);
+  const [refPickerOpen, setRefPickerOpen] = useState(false);
+  const agentFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Monaco Editor Tabs State
+  const [editorTabs, setEditorTabs] = useState<OpenEditorTab[]>([]);
+  const [activeTabPath, setActiveTabPath] = useState<string | null>(null);
+  const [cursorPos, setCursorPos] = useState({ line: 1, col: 1 });
+  const [outputLogs, setOutputLogs] = useState<string[]>([]);
+
+  // Local model cold-start warming banner (shown while awaiting first token)
+  const [localModelWarming, setLocalModelWarming] = useState(false);
+
+  // Tauri event subscription for OpenCode server logs
+  const opencodeLogListenerRef = useRef<UnlistenFn | null>(null);
+
+  // Runtime & Health State
   const [health, setHealth] = useState<OpenCodeHealthStatus | null>(null);
   const [isStartingServer, setIsStartingServer] = useState(false);
-
-  const [filesExpanded, setFilesExpanded] = useState(true);
-  const [sessionsExpanded, setSessionsExpanded] = useState(true);
 
   const [internalModel, setInternalModel] = useState<ModelSelection>({
     model: DEV_MODEL_CONFIGS[0].id,
@@ -308,18 +313,34 @@ export function DeveloperWorkspace({
   const hasReceivedContentRef = useRef<boolean>(false);
 
   useEffect(() => {
+    setLeftSidebarOpen(externalSidebarOpen);
+  }, [externalSidebarOpen]);
+
+  const appendOutputLog = useCallback((line: string) => {
+    const stamp = new Date().toLocaleTimeString();
+    setOutputLogs((prev) => [...prev.slice(-150), `[${stamp}] ${line}`]);
+  }, []);
+
+  useEffect(() => {
     onStreamingChange?.(isStreaming);
   }, [isStreaming, onStreamingChange]);
 
-  // Inactivity Watchdog (90s cold-start before any token/tool arrives, 45s once streaming begins)
+  // Inactivity Watchdog (240s cold-start before any token/tool arrives, 45s once streaming begins)
   useEffect(() => {
     if (!isStreaming) return;
     const id = setInterval(() => {
-      const timeoutMs = hasReceivedContentRef.current ? 45000 : 90000;
-      if (
-        lastEventAtRef.current > 0 &&
-        Date.now() - lastEventAtRef.current >= timeoutMs
-      ) {
+      const now = Date.now();
+      const silentFor =
+        lastEventAtRef.current > 0 ? now - lastEventAtRef.current : 0;
+
+      // Cold-start warming hint for local models (KV-cache prefill on 4GB VRAM GPUs)
+      if (!hasReceivedContentRef.current && silentFor >= 10000) {
+        setLocalModelWarming(true);
+      }
+
+      const timeoutMs = hasReceivedContentRef.current ? 45000 : 240000;
+      if (lastEventAtRef.current > 0 && silentFor >= timeoutMs) {
+        setLocalModelWarming(false);
         const timeoutSec = Math.round(timeoutMs / 1000);
         setIsStreaming(false);
         setStreamingStatus(null);
@@ -343,7 +364,57 @@ export function DeveloperWorkspace({
       }
     }, 1000);
     return () => clearInterval(id);
-  }, [isStreaming]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [isStreaming, setLocalModelWarming]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Pipe OpenCode server stdout/stderr into the bottom OUTPUT panel
+  useEffect(() => {
+    (async () => {
+      const unlisten = await listen<OpenCodeLogEvent>("opencode-log", (event) => {
+        const { stream, line } = event.payload;
+        const tag = stream === "stderr" ? "stderr" : "stdout";
+        appendOutputLog(`[OpenCode ${tag}] ${line}`);
+      });
+      opencodeLogListenerRef.current = unlisten;
+    })();
+    return () => {
+      if (opencodeLogListenerRef.current) {
+        opencodeLogListenerRef.current();
+        opencodeLogListenerRef.current = null;
+      }
+    };
+  }, [appendOutputLog]);
+
+  // Keyboard shortcuts for Developer IDE (Ctrl+`, Ctrl+Shift+E/A/F/G)
+  useEffect(() => {
+    if (!isActive) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "`") {
+        e.preventDefault();
+        setBottomPanelOpen((o) => !o);
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey) {
+        const k = e.key.toLowerCase();
+        if (k === "e") {
+          e.preventDefault();
+          setActivityView("explorer");
+          setLeftSidebarOpen(true);
+        } else if (k === "a") {
+          e.preventDefault();
+          setActivityView("sessions");
+          setLeftSidebarOpen(true);
+        } else if (k === "f") {
+          e.preventDefault();
+          setActivityView("search");
+          setLeftSidebarOpen(true);
+        } else if (k === "g") {
+          e.preventDefault();
+          setActivityView("git");
+          setLeftSidebarOpen(true);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isActive]);
 
   // Sync models from OpenCode CLI / server / ~/.config/opencode
   const syncOpenCodeModels = useCallback(async () => {
@@ -375,7 +446,6 @@ export function DeveloperWorkspace({
           });
         }
       }
-      // Group cleanly: Local Ollama Models first (keeping default gemma4:e2b at top), then OpenCode Models
       const localModels = merged.filter((m) => m.group === "Local Ollama Models");
       const openCodeModels = merged.filter((m) => m.group !== "Local Ollama Models");
       setAvailableModels([...localModels, ...openCodeModels]);
@@ -396,183 +466,268 @@ export function DeveloperWorkspace({
     });
   }, []);
 
-  const handleSelectProject = useCallback(async () => {
-    try {
-      const selected = await selectProjectDirectory();
-      if (selected) {
-        setProjectDir(selected);
-        localStorage.setItem(LOCAL_STORAGE_PROJECT_KEY, selected);
+  // Open a file in the center Monaco Editor
+  const openFileInEditor = useCallback(
+    async (filePath: string) => {
+      if (!projectDir) return;
+      const existing = editorTabs.find((t) => t.path === filePath);
+      if (existing) {
+        setActiveTabPath(filePath);
+        return;
       }
-    } catch (err) {
-      console.error("Failed to select project directory:", err);
-    }
-  }, []);
+      try {
+        const content = await readFileContent(projectDir, filePath);
+        const name = filePath.split(/[/\\]/).pop() || filePath;
+        const lang = detectMonacoLanguage(filePath);
+        const newTab: OpenEditorTab = {
+          path: filePath,
+          name,
+          content,
+          savedContent: content,
+          language: lang.id,
+          languageLabel: lang.label,
+        };
+        setEditorTabs((prev) => [...prev, newTab]);
+        setActiveTabPath(filePath);
+      } catch (err) {
+        appendOutputLog(`[Editor] Could not open ${filePath}: ${err}`);
+      }
+    },
+    [projectDir, editorTabs, appendOutputLog]
+  );
 
-  const handleClearProject = () => {
-    setProjectDir(null);
-    localStorage.removeItem(LOCAL_STORAGE_PROJECT_KEY);
-    setActiveSessionId(null);
-    setSessions([]);
-    setMessages([]);
-  };
+  // Open an Agent Manager edit in a center Monaco DiffEditor tab
+  const openDiffInEditor = useCallback(
+    async (filePath: string, oldStr: string, newStr: string) => {
+      if (!projectDir) return;
+      const diffPath = `diff:${filePath}`;
+      const existing = editorTabs.find((t) => t.path === diffPath);
+      if (existing) {
+        setActiveTabPath(diffPath);
+        return;
+      }
+      try {
+        const original = await readFileContent(projectDir, filePath);
+        const modified = oldStr
+          ? original.replace(oldStr, newStr)
+          : original;
+        const name = filePath.split(/[/\\]/).pop() || filePath;
+        const lang = detectMonacoLanguage(filePath);
+        const diffTab: OpenEditorTab = {
+          path: diffPath,
+          name,
+          content: modified,
+          savedContent: modified,
+          language: lang.id,
+          languageLabel: lang.label,
+          isDiff: true,
+          originalContent: original,
+        };
+        setEditorTabs((prev) => [...prev, diffTab]);
+        setActiveTabPath(diffPath);
+      } catch (err) {
+        appendOutputLog(`[Diff] Could not open ${filePath}: ${err}`);
+      }
+    },
+    [projectDir, editorTabs, appendOutputLog]
+  );
+
+  const handleSaveTab = useCallback(
+    async (filePath: string) => {
+      if (!projectDir) return;
+      const tab = editorTabs.find((t) => t.path === filePath);
+      if (!tab) return;
+      try {
+        await writeFileContent(projectDir, filePath, tab.content);
+        setEditorTabs((prev) =>
+          prev.map((t) =>
+            t.path === filePath ? { ...t, savedContent: t.content } : t
+          )
+        );
+        appendOutputLog(`[Editor] Saved ${tab.name}`);
+      } catch (err) {
+        appendOutputLog(`[Editor] Save failed for ${tab.name}: ${err}`);
+      }
+    },
+    [projectDir, editorTabs, appendOutputLog]
+  );
+
+  const handleCloseTab = useCallback(
+    (filePath: string) => {
+      setEditorTabs((prev) => {
+        const next = prev.filter((t) => t.path !== filePath);
+        if (activeTabPath === filePath) {
+          setActiveTabPath(next.length > 0 ? next[next.length - 1].path : null);
+        }
+        return next;
+      });
+    },
+    [activeTabPath]
+  );
+
+  const mountWorkspace = useCallback(
+    (dir: string) => {
+      setProjectDir(dir);
+      localStorage.setItem(LOCAL_STORAGE_PROJECT_KEY, dir);
+      setRecentWorkspaces((prev) => {
+        const next = [dir, ...prev.filter((d) => d !== dir)].slice(0, 6);
+        localStorage.setItem(LOCAL_STORAGE_RECENT_KEY, JSON.stringify(next));
+        return next;
+      });
+      setEditorTabs([]);
+      setActiveTabPath(null);
+      setActiveSessionId(null);
+      setMessages([]);
+      appendOutputLog(`[Workspace] Mounted ${dir}`);
+    },
+    [appendOutputLog]
+  );
+
+  const handleSelectProject = useCallback(
+    async (explicitDir?: string) => {
+      if (explicitDir) {
+        mountWorkspace(explicitDir);
+        return;
+      }
+      try {
+        const chosen = await selectProjectDirectory();
+        if (chosen) {
+          mountWorkspace(chosen);
+        }
+      } catch (err) {
+        appendOutputLog(`[Workspace] Failed to select directory: ${err}`);
+      }
+    },
+    [mountWorkspace, appendOutputLog]
+  );
 
   const refreshHealth = useCallback(async () => {
     try {
-      const status = await checkOpenCodeHealth();
-      setHealth(status);
-      onHealthChange?.(status);
-      return status;
+      const oc = await checkOpenCodeHealth();
+      setHealth(oc);
+      onHealthChange?.(oc);
     } catch {
-      const fallback: OpenCodeHealthStatus = {
-        healthy: false,
-        hostname: "127.0.0.1",
-        port: 4096,
-        managed: false,
-        error: "Failed to connect to OpenCode service",
-      };
-      setHealth(fallback);
-      onHealthChange?.(fallback);
-      return null;
+      // ignore
     }
   }, [onHealthChange]);
 
-  const handleStartServer = async () => {
+  const handleStartServer = useCallback(async () => {
     setIsStartingServer(true);
     try {
       const status = await ensureOpenCodeStarted();
       setHealth(status);
       onHealthChange?.(status);
+      if (status.healthy) {
+        appendOutputLog("[OpenCode] Server ready on 127.0.0.1:4096");
+      } else if (status.error) {
+        appendOutputLog(`[OpenCode] ${status.error}`);
+      }
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
       const fallback: OpenCodeHealthStatus = {
         healthy: false,
         hostname: "127.0.0.1",
         port: 4096,
         managed: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: msg,
       };
       setHealth(fallback);
       onHealthChange?.(fallback);
+      appendOutputLog(`[OpenCode] Start failed: ${msg}`);
     } finally {
       setIsStartingServer(false);
     }
-  };
+  }, [onHealthChange, appendOutputLog]);
 
   const handleStopServer = async () => {
-    setIsStartingServer(true);
     try {
       await stopOpenCode();
       await refreshHealth();
-    } finally {
-      setIsStartingServer(false);
+      appendOutputLog("[OpenCode] Server stopped");
+    } catch (err) {
+      appendOutputLog(`[OpenCode] Failed to stop: ${err}`);
     }
   };
 
-  // Lazy start: only triggered once Developer Assistant is opened
   useEffect(() => {
-    if (!isActive && !hasBeenActivatedRef.current) {
-      return;
-    }
-    hasBeenActivatedRef.current = true;
-
-    let mounted = true;
-    async function initialStart() {
-      setIsStartingServer(true);
-      try {
-        const status = await ensureOpenCodeStarted();
-        if (mounted) {
+    if (isActive && !hasBeenActivatedRef.current) {
+      hasBeenActivatedRef.current = true;
+      (async () => {
+        try {
+          const status = await checkOpenCodeHealth();
           setHealth(status);
           onHealthChange?.(status);
+          if (!status.healthy) {
+            await handleStartServer();
+          }
+        } catch {
+          await handleStartServer();
         }
-      } catch {
-        if (mounted) {
-          await refreshHealth();
-        }
-      } finally {
-        if (mounted) setIsStartingServer(false);
-      }
+      })();
     }
+  }, [isActive, handleStartServer, onHealthChange]);
 
-    initialStart();
-    const interval = setInterval(refreshHealth, 5000);
-    return () => {
-      mounted = false;
-      clearInterval(interval);
-    };
-  }, [isActive, refreshHealth, onHealthChange]);
+  useEffect(() => {
+    refreshHealth();
+    const timer = setInterval(refreshHealth, 5000);
+    return () => clearInterval(timer);
+  }, [refreshHealth]);
 
-  const loadSessions = useCallback(async () => {
+  const fetchSessions = useCallback(async () => {
+    if (!health?.healthy) return;
     setLoadingSessions(true);
     try {
       const list = await listDeveloperSessions(projectDir || undefined);
-      const sorted = [...list].sort(
-        (a, b) => (b.time?.updated || 0) - (a.time?.updated || 0)
-      );
-      setSessions(sorted);
-      return sorted;
+      setSessions(list);
     } catch (err) {
-      console.error("Failed to list sessions:", err);
-      return [];
+      appendOutputLog(`[OpenCode] Failed to list sessions: ${err}`);
     } finally {
       setLoadingSessions(false);
     }
-  }, [projectDir]);
+  }, [health?.healthy, projectDir, appendOutputLog]);
 
   useEffect(() => {
-    if (!isActive && !hasBeenActivatedRef.current) {
-      return;
+    if (health?.healthy) {
+      fetchSessions();
     }
-    loadSessions().then((list) => {
-      if (list.length > 0 && !activeSessionId) {
-        setActiveSessionId(list[0].id);
-      } else if (list.length === 0) {
-        setActiveSessionId(null);
-        setMessages([]);
-      }
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isActive, projectDir, loadSessions]);
+  }, [health?.healthy, projectDir, fetchSessions]);
 
   useEffect(() => {
-    if (!activeSessionId) {
-      setMessages([]);
+    if (!activeSessionId || !health?.healthy) {
+      if (!activeSessionId) setMessages([]);
       return;
     }
-    // Prevent overwriting optimistic messages when a new session is created mid-submit
+
     if (skipNextSessionLoadRef.current) {
       skipNextSessionLoadRef.current = false;
       return;
     }
 
-    let isMounted = true;
+    let cancelled = false;
     setLoadingMessages(true);
-
     getDeveloperSessionMessages(activeSessionId)
       .then((msgs) => {
-        if (isMounted) {
+        if (!cancelled) {
           setMessages(msgs);
           setTimeout(() => scrollToBottom(false), 50);
         }
       })
       .catch((err) => {
-        console.error("Failed to load session messages:", err);
-        if (isMounted) setMessages([]);
+        appendOutputLog(`[OpenCode] Failed to load messages: ${err}`);
       })
       .finally(() => {
-        if (isMounted) setLoadingMessages(false);
+        if (!cancelled) setLoadingMessages(false);
       });
 
     return () => {
-      isMounted = false;
+      cancelled = true;
     };
-  }, [activeSessionId, scrollToBottom]);
+  }, [activeSessionId, health?.healthy, scrollToBottom, appendOutputLog]);
 
   const handleNewSession = useCallback(async () => {
     if (isStreaming) return;
     try {
-      const title = `Session ${sessions.length + 1} (${new Date().toLocaleTimeString(
-        [],
-        { hour: "2-digit", minute: "2-digit" }
-      )})`;
+      const title = `Coding Session ${sessions.length + 1}`;
       const session = await createDeveloperSession(
         title,
         projectDir || undefined
@@ -584,7 +739,6 @@ export function DeveloperWorkspace({
       setStreamError(null);
       setPendingPermission(null);
     } catch (err) {
-      console.error("Failed to create session:", err);
       setStreamError(`Could not create session: ${err}`);
     }
   }, [isStreaming, sessions.length, projectDir]);
@@ -592,7 +746,7 @@ export function DeveloperWorkspace({
   useEffect(() => {
     registerActions?.({
       newSession: handleNewSession,
-      selectWorkspace: handleSelectProject,
+      selectWorkspace: () => handleSelectProject(),
       clearView: () => {
         if (!isStreaming) {
           setActiveSessionId(null);
@@ -610,6 +764,7 @@ export function DeveloperWorkspace({
       switch (event.type) {
         case "text_delta":
           hasReceivedContentRef.current = true;
+          setLocalModelWarming(false);
           setStreamingStatus("Writing response...");
           setMessages((prev) =>
             prev.map((msg) => {
@@ -685,23 +840,25 @@ export function DeveloperWorkspace({
 
         case "error":
           setStreamError(event.message);
+          appendOutputLog(`[OpenCode Error] ${event.message}`);
           setStreamingStatus(null);
           setIsStreaming(false);
           break;
 
         case "done":
-          setIsStreaming(false);
-          setStreamingStatus(null);
           if (streamStartAtRef.current > 0) {
             setLastCompletedDurationSec(
               Math.max(1, Math.round((Date.now() - streamStartAtRef.current) / 1000))
             );
           }
-          loadSessions();
+          setIsStreaming(false);
+          setStreamingStatus(null);
+          setPendingPermission(null);
+          fetchSessions();
           break;
       }
     },
-    [scrollToBottom, loadSessions]
+    [scrollToBottom, fetchSessions, appendOutputLog]
   );
 
   const handleSendPrompt = async (overrideText?: string) => {
@@ -714,14 +871,14 @@ export function DeveloperWorkspace({
           attachments
             .map((a) =>
               a.content
-                ? `[Attached: ${a.name}]\n\`\`\`\n${a.content}\n\`\`\``
-                : `[Attached: ${a.name}]`
+                ? `[Attached File: ${a.name}]\n\`\`\`\n${a.content}\n\`\`\``
+                : `[Attached File: ${a.name}]`
             )
             .join("\n\n")
         : "";
     const text = rawText + attachmentContext;
+    const serverReady = Boolean(health?.healthy);
 
-    // 1. Immediately clear input & show optimistic user + assistant turn
     if (!overrideText) setInputPrompt("");
     setAttachments([]);
     setLastSubmittedPrompt(rawText);
@@ -757,7 +914,6 @@ export function DeveloperWorkspace({
     };
     setMessages((prev) => [...prev, userMessage, assistantMessage]);
 
-    // 2. Ensure OpenCode is booted if user submitted while starting/offline
     if (!serverReady) {
       try {
         setIsStartingServer(true);
@@ -779,7 +935,6 @@ export function DeveloperWorkspace({
       }
     }
 
-    // 3. Create OpenCode session if needed without wiping optimistic messages
     let targetSessionId = activeSessionId;
     if (!targetSessionId) {
       try {
@@ -815,7 +970,6 @@ export function DeveloperWorkspace({
       }
     }
 
-    // Validate local Ollama model availability before dispatching to OpenCode
     if (chosenProviderId === "ollama") {
       try {
         const installed = await listOllamaInstalledModels();
@@ -828,7 +982,7 @@ export function DeveloperWorkspace({
           return;
         }
       } catch {
-        // Ignore if Ollama tag check fails and let OpenCode handle it
+        // Ignore if Ollama tag check fails
       }
     }
 
@@ -860,7 +1014,7 @@ export function DeveloperWorkspace({
       setIsStreaming(false);
       setStreamingStatus(null);
     } catch (err) {
-      console.error("Failed to cancel prompt:", err);
+      appendOutputLog(`[OpenCode] Failed to cancel prompt: ${err}`);
     }
   };
 
@@ -878,7 +1032,7 @@ export function DeveloperWorkspace({
       );
       setPendingPermission(null);
       setStreamingStatus(
-        decision === "reject" ? "Permission rejected" : "Permission granted"
+        decision === "reject" ? "Action rejected." : "Resuming execution..."
       );
     } catch (err) {
       setStreamError(`Permission response failed: ${err}`);
@@ -887,67 +1041,50 @@ export function DeveloperWorkspace({
     }
   };
 
-  const folderBasename = projectDir
-    ? projectDir.split(/[\\/]/).filter(Boolean).pop() || projectDir
-    : null;
-
-  const liveAgentSteps: AgentStep[] = useMemo(() => {
+  const liveAgentSteps = useMemo<AgentStep[]>(() => {
     if (!isStreaming) return [];
-    const lastMsg = messages[messages.length - 1];
-    const toolParts = (lastMsg?.parts || []).filter(
+    const lastAsst = [...messages].reverse().find((m) => m.role === "assistant");
+    const tools = (lastAsst?.parts ?? []).filter(
       (p): p is OpenCodeToolPart => p.type === "tool"
-    );
-    const hasText = (lastMsg?.parts || []).some(
-      (p) => p.type === "text" && (p as { text?: string }).text
     );
 
     const steps: AgentStep[] = [
       {
-        id: "plan",
+        id: "step-context",
+        label: projectDir ? `Workspace: ${projectDir.split(/[/\\]/).pop()}` : "Preparing workspace",
+        status: "done",
+      },
+      ...tools.map((t, idx) => ({
+        id: t.callID || t.id || `tool-step-${idx}`,
+        label: `Running ${t.tool}`,
+        status: (
+          t.state?.status === "error"
+            ? "error"
+            : t.state?.status === "completed" || t.state?.status === "done"
+              ? "done"
+              : "running"
+        ) as AgentStep["status"],
+      })),
+      {
+        id: "step-active",
         label: streamingStatus || `Waiting for ${activeDevModelLabel}...`,
-        status: toolParts.length > 0 || hasText ? "done" : "running",
-        detail: projectDir ? [`workspace: ${folderBasename}`] : undefined,
+        status: "running",
       },
     ];
-
-    if (toolParts.length > 0) {
-      const anyRunning = toolParts.some(
-        (t) =>
-          t.state?.status !== "completed" &&
-          t.state?.status !== "done" &&
-          t.state?.status !== "error"
-      );
-      steps.push({
-        id: "tools",
-        label: `Executing ${toolParts.length} tool call${
-          toolParts.length > 1 ? "s" : ""
-        }`,
-        status: anyRunning ? "running" : "done",
-        detail: toolParts.map(
-          (t) => `${t.tool}: ${t.state?.status || "running"}`
-        ),
-      });
-    }
-
-    if (hasText) {
-      steps.push({
-        id: "respond",
-        label: "Synthesizing response",
-        status: "running",
-      });
-    }
-
     return steps;
-  }, [isStreaming, messages, streamingStatus, projectDir, folderBasename]);
+  }, [isStreaming, messages, streamingStatus, projectDir]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const contextSegments: ContextSegment[] = useMemo(() => {
-    const historyChars = messages.reduce(
+  const contextSegments = useMemo<ContextSegment[]>(() => {
+    const promptTokens = Math.ceil(inputPrompt.length / 4);
+    const historyTokens = messages.reduce(
       (acc, m) =>
         acc +
         m.parts.reduce(
           (pAcc, p) =>
             pAcc +
-            (p.type === "text" ? ((p as { text?: string }).text || "").length : 120),
+            (p.type === "text"
+              ? Math.ceil(((p as { text?: string }).text?.length ?? 0) / 4)
+              : 80),
           0
         ),
       0
@@ -956,77 +1093,18 @@ export function DeveloperWorkspace({
       { id: "sys", label: "Agent Prompt", tokens: 640, color: "bg-zinc-500" },
       {
         id: "hist",
-        label: "Session Context",
-        tokens: Math.round(historyChars / 4),
-        color: "bg-emerald-500",
+        label: "Session Timeline",
+        tokens: Math.max(0, historyTokens),
+        color: "bg-zinc-300",
       },
       {
         id: "draft",
-        label: "Draft & Files",
-        tokens: Math.round(
-          (inputPrompt.length +
-            attachments.reduce((a, b) => a + (b.content?.length || 0), 0)) /
-            4
-        ),
-        color: "bg-zinc-300",
+        label: "Current Prompt",
+        tokens: promptTokens,
+        color: "bg-[#10B981]",
       },
     ];
-  }, [messages, inputPrompt, attachments]);
-
-  const slashCommands: SlashCommandOption[] = useMemo(
-    () => [
-      {
-        command: "/review",
-        label: "Code Review",
-        description: "Review git diff or workspace files",
-        insertText:
-          "Review the recent changes in this workspace for bugs and edge cases.",
-      },
-      {
-        command: "/test",
-        label: "Run Tests",
-        description: "Detect and run test suite",
-        insertText: "Run the project test suite and report any failures.",
-      },
-      {
-        command: "/explain",
-        label: "Explain Repo",
-        description: "Summarize architecture & entrypoints",
-        insertText:
-          "Explain the folder structure and core entrypoints of this repository.",
-      },
-      {
-        command: "/new",
-        label: "New Session",
-        description: "Create a fresh OpenCode session",
-        onTrigger: handleNewSession,
-      },
-    ],
-    [handleNewSession]
-  );
-
-  const approvalCalls: ApprovalToolCall[] = useMemo(() => {
-    if (!pendingPermission) return [];
-    return [
-      {
-        id: pendingPermission.id,
-        tool: pendingPermission.type || "tool",
-        title: pendingPermission.title,
-        input:
-          typeof pendingPermission.pattern === "string"
-            ? pendingPermission.pattern
-            : JSON.stringify(
-                pendingPermission.metadata ?? pendingPermission.pattern ?? {},
-                null,
-                2
-              ),
-        destructive: isDestructivePermission(pendingPermission),
-        state: "approval-requested",
-      },
-    ];
-  }, [pendingPermission]);
-
-  const serverReady = health?.healthy === true;
+  }, [inputPrompt, messages]);
 
   const activeDevModelLabel =
     availableModels.find((m) => m.id === activeModelKey)?.name ?? activeModelKey;
@@ -1040,549 +1118,789 @@ export function DeveloperWorkspace({
       sessionCount: sessions.length,
     });
   }, [
-    onInspectorStateChange,
     projectDir,
     activeDevModelLabel,
     activeModelKey,
     pendingPermission,
     sessions.length,
+    onInspectorStateChange,
+  ]);
+
+  const startResizeLeft = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = leftSidebarWidth;
+    const onMove = (ev: MouseEvent) => {
+      setLeftSidebarWidth(Math.min(400, Math.max(180, startW + ev.clientX - startX)));
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  const startResizeRight = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = agentPanelWidth;
+    const onMove = (ev: MouseEvent) => {
+      setAgentPanelWidth(Math.min(560, Math.max(280, startW - (ev.clientX - startX))));
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  const serverReady = Boolean(health?.healthy);
+  const folderBasename = projectDir
+    ? projectDir.split(/[/\\]/).filter(Boolean).pop() || projectDir
+    : null;
+  const activeEditorTab = editorTabs.find((t) => t.path === activeTabPath) ?? null;
+
+  useEffect(() => {
+    onTelemetryChange?.({
+      activeWorkspaceName: folderBasename,
+      cursorPosition: activeEditorTab ? { line: cursorPos.line, column: cursorPos.col } : null,
+      language: activeEditorTab?.languageLabel ?? null,
+      isPanelOpen: bottomPanelOpen,
+      onTogglePanel: () => setBottomPanelOpen((o) => !o),
+    });
+  }, [
+    folderBasename,
+    activeEditorTab,
+    cursorPos.line,
+    cursorPos.col,
+    bottomPanelOpen,
+    onTelemetryChange,
   ]);
 
   return (
-    <div className="flex h-full w-full overflow-hidden bg-[#0F1013] text-[#E4E4E7]">
-      {/* Left Explorer Sidebar (260px, #0A0A0C) */}
-      {sidebarOpen && (
-        <aside className="flex w-[260px] shrink-0 flex-col border-r border-white/[0.08] bg-[#0A0A0C]">
-          {/* Consolidated Workspace & OpenCode Runtime Header */}
-          <div className="space-y-2.5 border-b border-white/[0.08] p-3">
-            <div className="rounded-xl border border-white/[0.08] bg-[#16181D] p-2.5">
-              {projectDir ? (
-                <div
-                  className="flex items-center justify-between gap-2"
-                  title={projectDir}
-                >
-                  <div className="flex min-w-0 items-center gap-2">
-                    <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
-                    <span className="truncate font-mono text-[12px] font-medium text-zinc-100">
-                      {folderBasename}
-                    </span>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={handleSelectProject}
-                      className="rounded px-1.5 py-0.5 text-[11px] text-zinc-400 transition-colors hover:bg-white/[0.06] hover:text-zinc-100 cursor-pointer"
-                    >
-                      Switch
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleClearProject}
-                      className="rounded p-0.5 text-zinc-500 transition-colors hover:bg-white/[0.06] hover:text-zinc-200 cursor-pointer"
-                      title="Unmount workspace"
-                    >
-                      <X className="h-3 w-3" />
-                    </button>
-                  </div>
-                </div>
-              ) : (
+    <div className="flex h-full w-full flex-col overflow-hidden bg-[#111114] text-zinc-100">
+      {/* Main 4-Zone Workbench Row */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        {/* Zone 1: Far-Left Activity Bar (42px) */}
+        <nav
+          aria-label="IDE Activity Bar"
+          className="flex w-[42px] shrink-0 flex-col items-center justify-between border-r border-white/[0.07] bg-[#0C0C0E] py-2"
+        >
+          <div className="flex flex-col items-center gap-1">
+            {(
+              [
+                { id: "explorer", label: "Explorer (Ctrl+Shift+E)", icon: Files },
+                { id: "sessions", label: "Sessions (Ctrl+Shift+A)", icon: MessageSquare },
+                { id: "search", label: "Search (Ctrl+Shift+F)", icon: Search },
+                { id: "git", label: "Source Control (Ctrl+Shift+G)", icon: GitBranch },
+              ] as const
+            ).map((item) => {
+              const Icon = item.icon;
+              const active = leftSidebarOpen && activityView === item.id;
+              return (
                 <button
+                  key={item.id}
                   type="button"
-                  onClick={handleSelectProject}
-                  className="flex w-full items-center gap-2 text-left text-[12px] text-zinc-300 transition-colors hover:text-white cursor-pointer"
+                  title={item.label}
+                  onClick={() => {
+                    if (leftSidebarOpen && activityView === item.id) {
+                      setLeftSidebarOpen(false);
+                    } else {
+                      setActivityView(item.id);
+                      setLeftSidebarOpen(true);
+                    }
+                  }}
+                  className={cn(
+                    "relative flex h-9 w-[42px] items-center justify-center transition-colors cursor-pointer",
+                    active
+                      ? "text-white"
+                      : "text-zinc-500 hover:text-zinc-200"
+                  )}
                 >
-                  <FolderOpen className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
-                  <span>Select Project Folder...</span>
+                  {active && (
+                    <span className="absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded-r bg-[#10B981]" />
+                  )}
+                  <Icon className="h-4 w-4" />
                 </button>
-              )}
+              );
+            })}
+          </div>
 
-              {/* Inline OpenCode Engine Row */}
-              <div className="mt-2 flex items-center justify-between border-t border-white/[0.06] pt-2 text-[11px]">
-                <span className="flex items-center gap-1.5 font-mono text-zinc-400">
-                  <span
-                    className={cn(
-                      "h-1.5 w-1.5 rounded-full",
-                      serverReady
-                        ? "bg-[#10B981]"
-                        : isStartingServer
-                          ? "bg-zinc-400 animate-pulse"
-                          : "bg-zinc-600"
-                    )}
-                  />
-                  <span>127.0.0.1:4096</span>
-                </span>
-                {serverReady ? (
-                  <button
-                    type="button"
-                    onClick={handleStopServer}
-                    disabled={isStartingServer}
-                    className="rounded px-1.5 py-0.5 text-[10.5px] text-zinc-400 transition-colors hover:bg-white/[0.06] hover:text-zinc-100 cursor-pointer"
-                  >
-                    Stop
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={handleStartServer}
-                    disabled={isStartingServer}
-                    className="rounded px-1.5 py-0.5 text-[10.5px] text-zinc-300 transition-colors hover:bg-white/[0.06] hover:text-white cursor-pointer"
-                  >
-                    {isStartingServer ? "Starting..." : "Start"}
-                  </button>
-                )}
-              </div>
-              {!serverReady && health?.error && (
-                <p
-                  className="mt-1.5 break-words font-mono text-[10.5px] leading-snug text-red-400/90"
-                  title={health.error}
-                >
-                  {health.error}
-                </p>
-              )}
-            </div>
-
-            {/* Clean Monochrome New Coding Session Button */}
+          <div className="flex flex-col items-center gap-1">
             <button
               type="button"
-              onClick={handleNewSession}
-              disabled={isStreaming || !serverReady}
-              className="flex h-9 w-full items-center justify-between rounded-lg border border-white/[0.08] bg-white/[0.05] px-3 text-[13px] font-medium text-zinc-100 transition-colors duration-150 hover:bg-white/[0.09] disabled:opacity-45 cursor-pointer"
+              title="Toggle OpenCode Agent Panel"
+              onClick={() => setAgentPanelOpen((o) => !o)}
+              className={cn(
+                "flex h-9 w-[42px] items-center justify-center transition-colors cursor-pointer",
+                agentPanelOpen
+                  ? "text-emerald-400"
+                  : "text-zinc-500 hover:text-zinc-200"
+              )}
             >
-              <span className="flex items-center gap-2">
-                <Plus className="h-3.5 w-3.5 text-zinc-400" />
-                <span>New Coding Session</span>
-              </span>
-              <kbd className="font-mono text-[11px] text-zinc-500">Ctrl N</kbd>
+              <PanelRight className="h-4 w-4" />
             </button>
           </div>
+        </nav>
 
-          {/* Collapsible FILES & SESSIONS */}
-          <div className="flex-1 space-y-3 overflow-y-auto px-2.5 py-3">
-            {/* FILES Section */}
-            <div>
-              <button
-                type="button"
-                onClick={() => setFilesExpanded((v) => !v)}
-                className="flex w-full items-center gap-1 px-1.5 py-1 text-[10.5px] font-semibold uppercase tracking-[0.1em] text-zinc-500 hover:text-zinc-300 cursor-pointer"
-              >
-                {filesExpanded ? (
-                  <ChevronDown className="h-3 w-3" />
-                ) : (
-                  <ChevronRight className="h-3 w-3" />
-                )}
-                <span>Files</span>
-              </button>
-              {filesExpanded && (
-                <div className="mt-1 space-y-0.5 px-1.5">
-                  {projectDir ? (
-                    <div className="rounded-lg border border-white/[0.06] bg-white/[0.02] px-2.5 py-2 text-[12px] text-zinc-400">
-                      <div className="flex items-center gap-2 font-mono text-zinc-200">
-                        <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
-                        <span className="truncate">{folderBasename}/</span>
-                      </div>
-                      <p className="mt-1 truncate font-mono text-[10.5px] text-zinc-500">
-                        {projectDir}
-                      </p>
-                    </div>
-                  ) : (
-                    <p className="px-1.5 py-1.5 text-[12px] text-zinc-500">
-                      No folder mounted.
-                    </p>
-                  )}
-                </div>
-              )}
-            </div>
+        {/* Zone 2: Primary Left Sidebar (240px resizable) */}
+        {leftSidebarOpen && (
+          <>
+            <IdeExplorerSidebar
+              width={leftSidebarWidth}
+              activeView={activityView}
+              projectDir={projectDir}
+              recentWorkspaces={recentWorkspaces}
+              activeFilePath={activeTabPath}
+              sessions={sessions}
+              activeSessionId={activeSessionId}
+              loadingSessions={loadingSessions}
+              onSelectProject={handleSelectProject}
+              onOpenFile={openFileInEditor}
+              onSelectSession={(id) => {
+                setActiveSessionId(id);
+                setAgentPanelOpen(true);
+              }}
+              onNewSession={handleNewSession}
+              onLogOutput={appendOutputLog}
+            />
+            <div
+              onMouseDown={startResizeLeft}
+              className="w-[3px] shrink-0 cursor-col-resize bg-transparent transition-colors hover:bg-sky-500/40"
+            />
+          </>
+        )}
 
-            {/* SESSIONS Section */}
-            <div>
-              <button
-                type="button"
-                onClick={() => setSessionsExpanded((v) => !v)}
-                className="flex w-full items-center gap-1 px-1.5 py-1 text-[10.5px] font-semibold uppercase tracking-[0.1em] text-zinc-500 hover:text-zinc-300 cursor-pointer"
-              >
-                {sessionsExpanded ? (
-                  <ChevronDown className="h-3 w-3" />
-                ) : (
-                  <ChevronRight className="h-3 w-3" />
-                )}
-                <span>Sessions</span>
-              </button>
-              {sessionsExpanded && (
-                <div className="mt-1 space-y-0.5">
-                  {loadingSessions ? (
-                    <div className="px-2.5 py-2 text-[12.5px] text-zinc-500">
-                      Loading sessions...
-                    </div>
-                  ) : sessions.length === 0 ? (
-                    <div className="px-2.5 py-2 text-[12.5px] text-zinc-500">
-                      No sessions yet.
-                    </div>
-                  ) : (
-                    sessions.map((sess) => {
-                      const selected = sess.id === activeSessionId;
-                      return (
-                        <button
-                          key={sess.id}
-                          type="button"
-                          onClick={() => !isStreaming && setActiveSessionId(sess.id)}
-                          className={cn(
-                            "flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[13px] transition-colors cursor-pointer",
-                            selected
-                              ? "bg-white/[0.08] font-medium text-white"
-                              : "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-100"
-                          )}
-                        >
-                          <span className="flex min-w-0 items-center gap-2">
-                            <Terminal className="h-3.5 w-3.5 shrink-0 opacity-60" />
-                            <span className="truncate">
-                              {sess.title || "Untitled Session"}
-                            </span>
-                          </span>
-                        </button>
-                      );
-                    })
-                  )}
-                </div>
-              )}
-            </div>
-          </div>
-        </aside>
-      )}
+        {/* Zone 3: Center Monaco Code Editor & Collapsible Bottom Drawer */}
+        <IdeEditorPane
+          projectDir={projectDir}
+          tabs={editorTabs}
+          activeTabPath={activeTabPath}
+          bottomOpen={bottomPanelOpen}
+          outputLogs={outputLogs}
+          onSelectTab={setActiveTabPath}
+          onCloseTab={handleCloseTab}
+          onChangeTabContent={(path, content) =>
+            setEditorTabs((prev) =>
+              prev.map((t) => (t.path === path ? { ...t, content } : t))
+            )
+          }
+          onSaveTab={handleSaveTab}
+          onCursorChange={setCursorPos}
+          onToggleBottom={() => setBottomPanelOpen((o) => !o)}
+        />
 
-      {/* Main Workbench Canvas (#0F1013) */}
-      <section className="relative flex min-w-0 flex-1 flex-col bg-[#0F1013]">
-        <div className="flex-1 overflow-y-auto pt-6 pb-4">
-          <div className="mx-auto w-full max-w-[780px] px-6">
-            {loadingMessages ? (
-              <div className="py-12 text-center text-xs text-zinc-500">
-                Loading session history...
-              </div>
-            ) : messages.length === 0 && !isStreaming ? (
-              <div className="mx-auto flex min-h-[56vh] max-w-[680px] flex-col justify-center">
-                <div className="mb-4 inline-flex h-9 w-9 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.04]">
-                  <Terminal className="h-4 w-4 text-zinc-200" />
-                </div>
-                <h1 className="text-[18px] font-medium tracking-tight text-zinc-100">
-                  LEVIATHAN Developer
-                </h1>
-                <p className="mt-1 font-mono text-[12px] text-zinc-500">
-                  {projectDir || "Select a project folder in the explorer to begin."}
-                </p>
-
-                {/* 3 Structured Horizontal Action Rows */}
-                <div className="mt-6 divide-y divide-white/[0.07] overflow-hidden rounded-xl border border-white/[0.08] bg-[#16181D]">
-                  {DEV_QUICK_ACTIONS.map((action) => {
-                    const Icon = action.icon;
-                    return (
-                      <button
-                        key={action.title}
-                        type="button"
-                        onClick={() => handleSendPrompt(action.prompt)}
-                        disabled={isStreaming}
-                        className="group flex w-full items-center justify-between px-4 py-3 text-left transition-colors duration-150 hover:bg-white/[0.04] disabled:opacity-40 cursor-pointer"
+        {/* Zone 4: Right Docked Antigravity Agent Manager (380px resizable) */}
+        {agentPanelOpen && (
+          <>
+            <div
+              onMouseDown={startResizeRight}
+              className="w-[4px] shrink-0 cursor-ew-resize bg-transparent transition-colors hover:bg-emerald-500/40"
+              title="Drag to resize Agent Manager"
+            />
+            <section
+              style={{ width: agentPanelWidth }}
+              className="flex shrink-0 flex-col border-l border-white/[0.07] bg-[#16161A]"
+            >
+              {/* Clean Agent Header (36px) */}
+              <div className="flex h-9 shrink-0 items-center justify-between border-b border-white/[0.07] px-3">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <select
+                    aria-label="Active OpenCode Session"
+                    value={activeSessionId ?? ""}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val) setActiveSessionId(val);
+                    }}
+                    className="max-w-[175px] truncate rounded bg-transparent px-1.5 py-1 text-[12px] font-medium text-zinc-200 outline-none hover:bg-white/[0.05] cursor-pointer"
+                  >
+                    <option value="" className="bg-[#16161A] text-zinc-300">
+                      New Mission
+                    </option>
+                    {sessions.map((s) => (
+                      <option
+                        key={s.id}
+                        value={s.id}
+                        className="bg-[#16161A] text-zinc-200"
                       >
-                        <div className="flex items-center gap-3">
-                          <Icon className="h-4 w-4 shrink-0 text-zinc-400 group-hover:text-zinc-200" />
-                          <div>
-                            <div className="text-[13px] font-medium text-zinc-200 group-hover:text-white">
-                              {action.title}
+                        {s.title || "Untitled Mission"}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={handleNewSession}
+                    disabled={isStreaming}
+                    title="New Mission / Session"
+                    className="rounded p-1 text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100 disabled:opacity-40 cursor-pointer"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={serverReady ? handleStopServer : handleStartServer}
+                    disabled={isStartingServer}
+                    title={serverReady ? "Stop OpenCode :4096" : "Start OpenCode :4096"}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.08] bg-[#111114] px-2 py-0.5 font-mono text-[10.5px] text-zinc-300 hover:border-white/[0.16] hover:text-white cursor-pointer"
+                  >
+                    <span
+                      className={cn(
+                        "h-1.5 w-1.5 rounded-full",
+                        serverReady
+                          ? "bg-[#10B981]"
+                          : isStartingServer
+                            ? "bg-amber-400 animate-pulse"
+                            : "bg-zinc-600"
+                      )}
+                    />
+                    <span>:4096</span>
+                    <Power className="h-2.5 w-2.5 text-zinc-400" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={fetchSessions}
+                    title="Refresh Sessions"
+                    className="rounded p-1 text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100 cursor-pointer"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                  </button>
+                </div>
+              </div>
+
+              {!serverReady && health?.error && (
+                <div className="border-b border-red-500/20 bg-red-500/10 px-3 py-1.5 font-mono text-[10.5px] text-red-300">
+                  {health.error}
+                </div>
+              )}
+
+              {/* Antigravity Mission Feed */}
+              <div className="flex-1 overflow-y-auto px-3.5 py-4">
+                {loadingMessages ? (
+                  <div className="py-12 text-center text-xs text-zinc-500">
+                    Loading mission timeline...
+                  </div>
+                ) : messages.length === 0 ? (
+                  <div className="space-y-4 py-3">
+                    <div className="space-y-1.5">
+                      <div className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-emerald-400/90">
+                        AGENT MANAGER // OPENCODE
+                      </div>
+                      {folderBasename ? (
+                        <span className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.08] bg-[#111114] px-2.5 py-0.5 font-mono text-[11px] text-zinc-300">
+                          <FolderGit2 className="h-3 w-3 text-zinc-400" />
+                          <span>{folderBasename}</span>
+                        </span>
+                      ) : (
+                        <p className="text-[12px] text-zinc-500">
+                          Mount a project folder to begin coding missions.
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="space-y-1.5">
+                      {[
+                        {
+                          title: "Audit architecture & entrypoints",
+                          prompt: "Audit repository architecture and summarize key entrypoints",
+                          icon: FolderGit2,
+                        },
+                        {
+                          title: "Find & fix recent regressions",
+                          prompt: "Inspect recent git changes and find potential regressions or bugs",
+                          icon: Bug,
+                        },
+                        {
+                          title: "Explain data flow across modules",
+                          prompt: "Explain the data flow across frontend, native bridge, and services",
+                          icon: Layers,
+                        },
+                      ].map((action) => {
+                        const Icon = action.icon;
+                        return (
+                          <button
+                            key={action.title}
+                            type="button"
+                            onClick={() => handleSendPrompt(action.prompt)}
+                            disabled={isStreaming}
+                            className="flex w-full items-center gap-2.5 rounded-lg border border-white/[0.07] bg-[#111114] px-3 py-2 text-left text-[12px] text-zinc-300 transition-colors hover:border-white/[0.14] hover:bg-white/[0.04] hover:text-white disabled:opacity-40 cursor-pointer"
+                          >
+                            <Icon className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+                            <span className="truncate">{action.title}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                    {messages.map((msg, msgIdx) => {
+                      const isUser = msg.role === "user";
+                      const isLastAssistant =
+                        !isUser && msgIdx === messages.length - 1;
+                      const toolParts = msg.parts.filter(
+                        (p): p is OpenCodeToolPart => p.type === "tool"
+                      );
+                      const textParts = msg.parts.filter(
+                        (p): p is { type: "text"; text: string } =>
+                          p.type === "text" && Boolean((p as { text?: string }).text)
+                      );
+
+                      if (isUser) {
+                        return (
+                          <div
+                            key={msg.id}
+                            className="rounded-lg border border-white/[0.08] bg-white/[0.03] px-3.5 py-2.5 text-left"
+                          >
+                            <div className="mb-1 font-mono text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                              YOU
                             </div>
-                            <div className="text-[11.5px] text-zinc-500">
-                              {action.subtitle}
+                            <div className="text-[12.5px] leading-relaxed text-zinc-100 whitespace-pre-wrap">
+                              {textParts.map((p) => p.text).join("\n")}
                             </div>
                           </div>
-                        </div>
-                        <ArrowRight className="h-3.5 w-3.5 text-zinc-600 transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-zinc-300" />
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            ) : (
-              <div className="space-y-6 pb-4">
-                {messages.map((msg, msgIdx) => {
-                  const isUser = msg.role === "user";
-                  const isLastAssistant =
-                    !isUser && msgIdx === messages.length - 1;
+                        );
+                      }
 
-                  const toolParts = msg.parts.filter(
-                    (p): p is OpenCodeToolPart => p.type === "tool"
-                  );
-                  const textParts = msg.parts.filter(
-                    (p): p is { type: "text"; text: string } =>
-                      p.type === "text" && Boolean((p as { text?: string }).text)
-                  );
+                      const bashTools = toolParts.filter((t) => isBashTool(t.tool));
+                      const editTools = toolParts.filter((t) => isEditTool(t.tool));
+                      const generalTools = toolParts.filter(
+                        (t) => !isBashTool(t.tool) && !isEditTool(t.tool)
+                      );
 
-                  if (isUser) {
-                    return (
-                      <div
-                        key={msg.id}
-                        className="rounded-lg border border-white/[0.08] bg-[#16181D] px-4 py-3"
-                      >
-                        <div className="min-w-0 whitespace-pre-wrap text-[13.5px] leading-relaxed text-zinc-100">
-                          {textParts.map((p) => p.text).join("\n")}
-                        </div>
-                      </div>
-                    );
-                  }
+                      const mappedToolCalls: ToolCallItem[] = generalTools.map(
+                        (t, idx) => ({
+                          id: t.callID || t.id || `${msg.id}-tool-${idx}`,
+                          tool: t.tool,
+                          running: `Running ${t.tool}`,
+                          done: `Completed ${t.tool}`,
+                          detail:
+                            typeof t.state?.input === "string"
+                              ? t.state.input.slice(0, 60)
+                              : undefined,
+                          state: mapToolState(t.state?.status),
+                          error: t.state?.error,
+                        })
+                      );
 
-                  const bashTools = toolParts.filter((t) => isBashTool(t.tool));
-                  const editTools = toolParts.filter((t) => isEditTool(t.tool));
-                  const generalTools = toolParts.filter(
-                    (t) => !isBashTool(t.tool) && !isEditTool(t.tool)
-                  );
+                      const touchedFiles = Array.from(
+                        new Set(
+                          toolParts
+                            .map(extractFilePathFromTool)
+                            .filter((p): p is string => Boolean(p))
+                        )
+                      );
 
-                  const mappedToolCalls: ToolCallItem[] = generalTools.map(
-                    (t, idx) => ({
-                      id: t.callID || t.id || `${msg.id}-tool-${idx}`,
-                      tool: t.tool,
-                      running: `Running ${t.tool}`,
-                      done: `Completed ${t.tool}`,
-                      detail:
-                        typeof t.state?.input === "string"
-                          ? t.state.input.slice(0, 60)
-                          : undefined,
-                      state: mapToolState(t.state?.status),
-                      error: t.state?.error,
-                    })
-                  );
+                      const diffEdits = new Map<
+                        string,
+                        { oldStr: string; newStr: string }
+                      >();
+                      for (const t of editTools) {
+                        const inp = t.state?.input as
+                          | Record<string, unknown>
+                          | undefined;
+                        const oldStr =
+                          (inp?.oldString as string) ||
+                          (inp?.old_str as string) ||
+                          "";
+                        const newStr =
+                          (inp?.newString as string) ||
+                          (inp?.new_str as string) ||
+                          (inp?.content as string) ||
+                          "";
+                        const fp = extractFilePathFromTool(t);
+                        if (fp && (oldStr || newStr)) {
+                          diffEdits.set(fp, { oldStr, newStr });
+                        }
+                      }
 
-                  const diffFiles: FileChange[] = editTools
-                    .map(buildDiffFileFromTool)
-                    .filter((f): f is FileChange => f !== null);
+                      const diffFiles: FileChange[] = editTools
+                        .map(buildDiffFileFromTool)
+                        .filter((f): f is FileChange => f !== null);
 
-                  return (
-                    <div key={msg.id} className="flex flex-col items-start">
-                      <div className="mb-2 flex items-center gap-2 text-xs text-zinc-400">
-                        <span className="inline-flex h-5 w-5 items-center justify-center rounded border border-white/[0.08] bg-[#16181D] text-zinc-300">
-                          <Terminal className="h-3 w-3" />
-                        </span>
-                        <span className="font-medium text-zinc-200">
-                          OpenCode
-                        </span>
-                        <span className="text-zinc-600">·</span>
-                        <span className="font-mono text-[11px] text-zinc-500">
-                          {activeDevModelLabel}
-                        </span>
-                      </div>
+                      return (
+                        <div key={msg.id} className="space-y-2">
+                          <div className="flex items-center gap-2 text-[11px] text-zinc-400">
+                            <Terminal className="h-3 w-3 text-emerald-400" />
+                            <span className="font-medium text-zinc-200">
+                              OpenCode
+                            </span>
+                            <span className="text-zinc-600">·</span>
+                            <span className="truncate font-mono text-[10.5px] text-zinc-500">
+                              {activeDevModelLabel}
+                            </span>
+                          </div>
 
-                      <div className="w-full space-y-3 text-left items-start pl-7">
-                        {isLastAssistant &&
-                          isStreaming &&
-                          liveAgentSteps.length === 0 && (
-                            <div className="flex items-center gap-2 text-[13px] text-zinc-400">
-                              <span className="h-1.5 w-1.5 rounded-full bg-[#10B981] animate-pulse" />
-                              <span>
-                                {streamingStatus || `Waiting for ${activeDevModelLabel}...`}
+                          {localModelWarming && (
+                            <div className="flex items-center gap-2 mb-2 text-[11px] text-zinc-400">
+                              <span
+                                className="h-1.5 w-1.5 rounded-full bg-[#10B981] animate-pulse"
+                              />
+                              <span className="font-medium text-emerald-400">
+                                Warming up local model &amp; loading workspace
+                                context…
                               </span>
                             </div>
                           )}
 
-                        {isLastAssistant &&
-                          !isStreaming &&
-                          lastCompletedDurationSec !== null &&
-                          textParts.length > 0 && (
-                            <div className="text-[11px] font-mono text-zinc-500">
-                              Completed in {lastCompletedDurationSec}s
-                            </div>
-                          )}
+                          <div className="ml-1.5 space-y-2.5 border-l border-white/[0.08] pl-3">
 
-                        {isLastAssistant &&
-                          isStreaming &&
-                          liveAgentSteps.length > 0 && (
-                            <div className="w-full text-left">
+                          {isLastAssistant &&
+                            isStreaming &&
+                            liveAgentSteps.length === 0 && (
+                              <div className="flex items-center gap-2 text-[12px] text-zinc-400">
+                                <span className="h-1.5 w-1.5 rounded-full bg-[#10B981] animate-pulse" />
+                                <span>
+                                  {streamingStatus || `Waiting for ${activeDevModelLabel}...`}
+                                </span>
+                              </div>
+                            )}
+
+                          {isLastAssistant &&
+                            !isStreaming &&
+                            lastCompletedDurationSec !== null &&
+                            textParts.length > 0 && (
+                              <div className="font-mono text-[10.5px] text-zinc-500">
+                                Completed in {lastCompletedDurationSec}s
+                              </div>
+                            )}
+
+                          {isLastAssistant &&
+                            isStreaming &&
+                            liveAgentSteps.length > 0 && (
                               <AIStateLoading
                                 steps={liveAgentSteps}
                                 collapseWhenDone
                                 className="mx-0 max-w-none justify-start"
                               />
+                            )}
+
+                          {mappedToolCalls.length > 0 && (
+                            <AIToolCalls calls={mappedToolCalls} />
+                          )}
+
+                          {touchedFiles.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5">
+                              {touchedFiles.map((fp) => (
+                                <button
+                                  key={fp}
+                                  type="button"
+                                  onClick={() => openFileInEditor(fp)}
+                                  title={`Open ${fp} in Monaco Editor`}
+                                  className="inline-flex items-center gap-1 rounded border border-white/[0.08] bg-[#111114] px-2 py-0.5 font-mono text-[10.5px] text-sky-400 hover:border-sky-400/40 hover:bg-sky-500/10 cursor-pointer"
+                                >
+                                  <span>{fp.split(/[/\\]/).pop()}</span>
+                                </button>
+                              ))}
                             </div>
                           )}
 
-                        {mappedToolCalls.length > 0 && (
-                          <AIToolCalls calls={mappedToolCalls} />
-                        )}
+                          {bashTools.map((bt, bIdx) => {
+                            const inp = bt.state?.input as
+                              | { command?: string }
+                              | string
+                              | undefined;
+                            const cmd =
+                              typeof inp === "string"
+                                ? inp
+                                : inp?.command || JSON.stringify(inp ?? "");
+                            const out =
+                              typeof bt.state?.output === "string"
+                                ? bt.state.output
+                                : bt.state?.error || "";
+                            const st =
+                              bt.state?.status === "error"
+                                ? "error"
+                                : bt.state?.status === "completed" ||
+                                    bt.state?.status === "done"
+                                  ? "done"
+                                  : "running";
+                            return (
+                              <AICodeRun
+                                key={bt.callID || bt.id || `${msg.id}-bash-${bIdx}`}
+                                filename="terminal"
+                                code={cmd}
+                                stdout={out}
+                                status={st}
+                              />
+                            );
+                          })}
 
-                        {bashTools.map((bt, bIdx) => {
-                          const inp = bt.state?.input as
-                            | { command?: string }
-                            | string
-                            | undefined;
-                          const cmd =
-                            typeof inp === "string"
-                              ? inp
-                              : inp?.command || JSON.stringify(inp ?? "");
-                          const out =
-                            typeof bt.state?.output === "string"
-                              ? bt.state.output
-                              : bt.state?.error || "";
-                          const st =
-                            bt.state?.status === "error"
-                              ? "error"
-                              : bt.state?.status === "completed" ||
-                                  bt.state?.status === "done"
-                                ? "done"
-                                : "running";
-                          return (
-                            <AICodeRun
-                              key={
-                                bt.callID || bt.id || `${msg.id}-bash-${bIdx}`
-                              }
-                              filename="terminal"
-                              code={cmd}
-                              stdout={out}
-                              status={st}
-                            />
-                          );
-                        })}
+                          {diffFiles.length > 0 && (
+                            <>
+                              <div className="flex flex-wrap gap-1.5 mb-3">
+                                {diffFiles.map((df) => {
+                                  const edit = diffEdits.get(df.path);
+                                  return (
+                                    <button
+                                      key={df.path}
+                                      type="button"
+                                      disabled={!edit}
+                                      onClick={() =>
+                                        edit &&
+                                        openDiffInEditor(
+                                          df.path,
+                                          edit.oldStr,
+                                          edit.newStr
+                                        )
+                                      }
+                                      title={`View diff for ${df.path}`}
+                                      className="inline-flex items-center gap-1 rounded border border-white/[0.08] bg-[#111114] px-2 py-0.5 font-mono text-[10.5px] text-sky-400 hover:border-sky-400/40 hover:bg-sky-500/10 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                                    >
+                                      <span className="text-[10px]">Diff</span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                              <AIDiffReview files={diffFiles} />
+                            </>
+                          )}
 
-                        {diffFiles.length > 0 && (
-                          <AIDiffReview files={diffFiles} />
-                        )}
+                          {textParts.length > 0 && (
+                            <div className="text-[13px] leading-relaxed text-zinc-200">
+                              <MarkdownRenderer
+                                content={textParts.map((p) => p.text).join("\n")}
+                              />
+                            </div>
+                          )}
+                          </div>
+                        </div>
+                      );
+                    })}
 
-                        {textParts.length > 0 && (
-                          <MarkdownRenderer
-                            content={textParts.map((p) => p.text).join("")}
-                            className="text-[14px] leading-relaxed text-[#E4E4E7]"
-                          />
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-
-                {pendingPermission && (
-                  <div className="space-y-2 rounded-xl border border-white/[0.1] bg-[#16181D] p-3">
-                    <AIToolApproval
-                      calls={approvalCalls}
-                      onRespond={(_id, approved, always) => {
-                        if (!isRespondingPermission) {
+                    {pendingPermission && (
+                      <AIToolApproval
+                        calls={[
+                          {
+                            id: pendingPermission.id,
+                            tool: pendingPermission.type,
+                            title:
+                              pendingPermission.title ||
+                              `Run ${pendingPermission.type}`,
+                            input: pendingPermission.metadata
+                              ? JSON.stringify(
+                                  pendingPermission.metadata,
+                                  null,
+                                  2
+                                )
+                              : pendingPermission.type,
+                            reason: `OpenCode requests permission to execute ${pendingPermission.type}.`,
+                            destructive: pendingPermission.type
+                              .toLowerCase()
+                              .includes("bash"),
+                            state: isRespondingPermission
+                              ? "approval-responded"
+                              : "approval-requested",
+                          },
+                        ]}
+                        onRespond={(_id, approved, always) => {
                           handlePermissionDecision(
-                            approved ? (always ? "always" : "once") : "reject"
+                            !approved ? "reject" : always ? "always" : "once"
                           );
-                        }
-                      }}
-                    />
-                    {isDestructivePermission(pendingPermission) && (
-                      <div className="flex items-center justify-between border-t border-white/[0.06] pt-2">
-                        <span className="text-[11px] text-zinc-400">
-                          Destructive action: press and hold to confirm once
-                        </span>
-                        <HoldButton
-                          variant="orange"
-                          holdDuration={900}
-                          onHoldComplete={() => handlePermissionDecision("once")}
-                          disabled={isRespondingPermission}
-                          className="h-8 min-w-36 text-xs"
-                        >
-                          Hold to Approve
-                        </HoldButton>
+                        }}
+                      />
+                    )}
+
+                    {stalledReason && (
+                      <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-[11.5px] text-amber-300">
+                        <div className="flex items-center gap-2">
+                          <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                          <span>{stalledReason}</span>
+                        </div>
+                        {lastSubmittedPrompt && (
+                          <button
+                            type="button"
+                            onClick={() => handleSendPrompt(lastSubmittedPrompt)}
+                            className="shrink-0 rounded border border-amber-400/30 bg-amber-400/15 px-2 py-0.5 text-[11px] font-medium text-amber-200 hover:bg-amber-400/25 cursor-pointer"
+                          >
+                            Retry
+                          </button>
+                        )}
                       </div>
                     )}
+
+                    {streamError && (
+                      <div className="flex items-center gap-2 rounded-lg border border-red-500/25 bg-red-500/10 px-3 py-2 text-[11.5px] text-red-400">
+                        <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                        <span>{streamError}</span>
+                      </div>
+                    )}
+
+                    <div ref={messagesEndRef} />
+                  </div>
+                )}
+              </div>
+
+              {/* Two-Row Uncramped Agent Composer (#18181D) */}
+              <div className="relative shrink-0 border-t border-white/[0.07] bg-[#16161A] p-2.5">
+                {refPickerOpen && editorTabs.length > 0 && (
+                  <div className="absolute bottom-full left-2.5 right-2.5 z-30 mb-1.5 rounded-lg border border-white/[0.1] bg-[#18181D] p-1.5 shadow-xl">
+                    <div className="mb-1 px-1.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                      Reference Open Tab
+                    </div>
+                    {editorTabs.map((t) => (
+                      <button
+                        key={t.path}
+                        type="button"
+                        onClick={() => {
+                          if (!attachments.some((a) => a.id === t.path)) {
+                            setAttachments((prev) => [
+                              ...prev,
+                              { id: t.path, name: t.name, content: t.content },
+                            ]);
+                          }
+                          setRefPickerOpen(false);
+                        }}
+                        className="flex w-full items-center gap-2 rounded px-2 py-1 text-left font-mono text-[11px] text-zinc-300 hover:bg-white/[0.06] hover:text-white cursor-pointer"
+                      >
+                        <Paperclip className="h-3 w-3 text-zinc-500" />
+                        <span className="truncate">{t.name}</span>
+                      </button>
+                    ))}
                   </div>
                 )}
 
-                {stalledReason && (
-                  <div className="flex flex-col items-start gap-2.5 rounded-xl border border-amber-500/25 bg-[#16181D] px-4 py-3 text-left text-xs text-zinc-300">
-                    <span>{stalledReason}</span>
-                    <div className="flex items-center gap-2">
-                      {lastSubmittedPrompt && (
+                <div className="rounded-xl border border-white/[0.1] bg-[#18181D] transition-colors focus-within:border-emerald-500/40">
+                  {/* Attached @file chips */}
+                  {attachments.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1 px-3 pt-2">
+                      {attachments.map((att) => (
+                        <span
+                          key={att.id}
+                          className="inline-flex items-center gap-1 rounded border border-white/[0.08] bg-[#111114] px-1.5 py-0.5 font-mono text-[10.5px] text-zinc-300"
+                        >
+                          <span className="max-w-[140px] truncate">{att.name}</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setAttachments((prev) =>
+                                prev.filter((a) => a.id !== att.id)
+                              )
+                            }
+                            className="text-zinc-500 hover:text-white cursor-pointer"
+                            aria-label={`Remove ${att.name}`}
+                          >
+                            <X className="h-2.5 w-2.5" />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Top Row: Full-width auto-growing textarea */}
+                  <textarea
+                    value={inputPrompt}
+                    onChange={(e) => setInputPrompt(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey) {
+                        e.preventDefault();
+                        handleSendPrompt();
+                      }
+                    }}
+                    placeholder="Assign a coding task or type @ to reference files..."
+                    rows={2}
+                    className="min-h-[44px] max-h-[140px] w-full resize-none bg-transparent px-3 pt-2.5 pb-1 text-[12.5px] leading-relaxed text-zinc-100 placeholder:text-zinc-500 outline-none"
+                  />
+
+                  {/* Bottom Toolbar Row */}
+                  <div className="flex items-center justify-between border-t border-white/[0.05] px-2 py-1.5">
+                    <div className="flex items-center gap-1">
+                      <input
+                        ref={agentFileInputRef}
+                        type="file"
+                        className="hidden"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (!file) return;
+                          const reader = new FileReader();
+                          reader.onload = () => {
+                            setAttachments((prev) => [
+                              ...prev,
+                              {
+                                id: `${file.name}-${Date.now()}`,
+                                name: file.name,
+                                content:
+                                  typeof reader.result === "string"
+                                    ? reader.result.slice(0, 12000)
+                                    : undefined,
+                              },
+                            ]);
+                          };
+                          reader.readAsText(file);
+                          e.target.value = "";
+                        }}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => agentFileInputRef.current?.click()}
+                        title="Attach file"
+                        className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100 cursor-pointer"
+                      >
+                        <Paperclip className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setRefPickerOpen((o) => !o)}
+                        disabled={editorTabs.length === 0}
+                        title={
+                          editorTabs.length > 0
+                            ? "Reference open editor tab"
+                            : "Open a file in the editor to reference it"
+                        }
+                        className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100 disabled:opacity-35 cursor-pointer"
+                      >
+                        <AtSign className="h-3.5 w-3.5" />
+                      </button>
+                      <AIModelSelector
+                        compact
+                        models={availableModels}
+                        onRefresh={syncOpenCodeModels}
+                        isRefreshing={isRefreshingModels}
+                        value={modelSelection}
+                        onChange={(sel) => {
+                          setInternalModel(sel);
+                          onSelectModelKey?.(sel.model);
+                        }}
+                      />
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <AIContextMeter
+                        segments={contextSegments}
+                        limit={16384}
+                      />
+                      {isStreaming ? (
                         <button
                           type="button"
-                          onClick={() => handleSendPrompt(lastSubmittedPrompt)}
-                          className="rounded-lg border border-white/[0.1] bg-white/[0.06] px-2.5 py-1 text-[11px] font-medium text-zinc-100 hover:bg-white/[0.1] cursor-pointer"
+                          onClick={handleCancel}
+                          title="Stop agent"
+                          className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-red-500/40 bg-red-500/20 text-red-400 hover:bg-red-500/30 cursor-pointer"
                         >
-                          Retry Prompt
+                          <Square className="h-3 w-3 fill-current" />
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => handleSendPrompt()}
+                          disabled={!inputPrompt.trim()}
+                          title="Send task"
+                          className="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-emerald-500 text-zinc-950 transition-colors hover:bg-emerald-400 disabled:bg-white/[0.08] disabled:text-zinc-500 cursor-pointer"
+                        >
+                          <ArrowUp className="h-3.5 w-3.5" />
                         </button>
                       )}
-                      <button
-                        type="button"
-                        onClick={handleStartServer}
-                        className="rounded-lg border border-white/[0.1] px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-white/[0.06] cursor-pointer"
-                      >
-                        Restart OpenCode
-                      </button>
                     </div>
                   </div>
-                )}
-
-                {streamError && (
-                  <div className="flex items-center justify-between gap-3 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-                    <span>{streamError}</span>
-                    {lastSubmittedPrompt && !isStreaming && (
-                      <button
-                        type="button"
-                        onClick={() => handleSendPrompt(lastSubmittedPrompt)}
-                        className="shrink-0 rounded border border-destructive/40 px-2 py-0.5 text-[11px] font-medium hover:bg-destructive/20 cursor-pointer"
-                      >
-                        Retry
-                      </button>
-                    )}
-                  </div>
-                )}
-
-                <div ref={messagesEndRef} />
+                </div>
               </div>
-            )}
-          </div>
-        </div>
-
-        {/* Sleek Floating Composer & Subtle Status Pill (No Loud Yellow Banner) */}
-        <div className="shrink-0 bg-gradient-to-t from-[#0F1013] via-[#0F1013]/95 to-transparent px-6 pt-2 pb-5">
-          <div className="mx-auto flex w-full max-w-[760px] flex-col items-center gap-2">
-            {!serverReady && (
-              <button
-                type="button"
-                onClick={handleStartServer}
-                disabled={isStartingServer}
-                className="inline-flex items-center gap-2 rounded-full border border-white/[0.08] bg-[#16181D] px-3 py-1 font-mono text-[11px] text-zinc-400 transition-colors hover:border-white/[0.16] hover:text-zinc-200 cursor-pointer"
-              >
-                <span
-                  className={cn(
-                    "h-1.5 w-1.5 rounded-full",
-                    isStartingServer
-                      ? "bg-[#10B981] animate-pulse"
-                      : "bg-zinc-500"
-                  )}
-                />
-                <span>
-                  {isStartingServer
-                    ? "Starting :4096..."
-                    : "Offline — Click to Start :4096"}
-                </span>
-              </button>
-            )}
-
-            <AIInputSelector
-              value={inputPrompt}
-              onChange={setInputPrompt}
-              onSubmit={() => handleSendPrompt()}
-              onStop={handleCancel}
-              isStreaming={isStreaming}
-              disabled={false}
-              placeholder="Ask OpenCode to inspect, edit, or debug..."
-              accent="developer"
-              obsidianSurface
-              models={availableModels}
-              onRefreshModels={syncOpenCodeModels}
-              isRefreshingModels={isRefreshingModels}
-              selectedModel={modelSelection}
-              onModelChange={(sel) => {
-                setInternalModel(sel);
-                onSelectModelKey?.(sel.model);
-              }}
-              contextSegments={contextSegments}
-              contextLimit={16384}
-              slashCommands={slashCommands}
-              attachments={attachments}
-              onAttachFile={(att) => setAttachments((prev) => [...prev, att])}
-              onRemoveAttachment={(id) =>
-                setAttachments((prev) => prev.filter((a) => a.id !== id))
-              }
-            />
-          </div>
-        </div>
-      </section>
+            </section>
+          </>
+        )}
+      </div>
     </div>
   );
 }

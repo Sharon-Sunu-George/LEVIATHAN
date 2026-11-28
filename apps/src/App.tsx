@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Titlebar } from "@/components/layout/Titlebar";
-import { StatusBar } from "@/components/layout/StatusBar";
+import { StatusBar, type IdeTelemetry } from "@/components/layout/StatusBar";
 import {
   RightInspector,
   type DeveloperInspectorState,
@@ -42,6 +42,9 @@ export function App() {
     useState<OpenCodeHealthStatus | null>(null);
   const [personalBusy, setPersonalBusy] = useState(false);
   const [developerBusy, setDeveloperBusy] = useState(false);
+  const [ideTelemetry, setIdeTelemetry] = useState<IdeTelemetry | undefined>(
+    undefined
+  );
 
   const [personalModel, setPersonalModel] = useState(PERSONAL_MODELS[0].id);
   const [developerModelKey, setDeveloperModelKey] = useState(
@@ -230,6 +233,7 @@ export function App() {
               onStreamingChange={setDeveloperBusy}
               onHealthChange={setOpenCodeHealth}
               onInspectorStateChange={setDeveloperInspector}
+              onTelemetryChange={setIdeTelemetry}
               registerActions={(actions) => {
                 developerActionsRef.current = actions;
               }}
@@ -254,12 +258,13 @@ export function App() {
         )}
       </div>
 
-      {/* Zone 5: Bottom Workbench Status Bar (24px) */}
+      {/* Zone 5: Unified Bottom Workbench Status Bar (24px) */}
       <StatusBar
         activeMode={activeTab}
         brainHealth={brainHealth}
         openCodeHealth={openCodeHealth}
         onOpenSettings={() => setSettingsOpen(true)}
+        ideTelemetry={ideTelemetry}
       />
 
       <CommandPalette

@@ -19,7 +19,7 @@ import { cn } from "@/lib/utils";
 import { MarkdownRenderer } from "@/components/chat/MarkdownRenderer";
 import {
   LeviCompanion,
-  type LeviState,
+  type LeviExpression,
 } from "@/components/personal/LeviCompanion";
 import {
   Dialog,
@@ -50,6 +50,9 @@ import {
   renameConversation,
   deleteConversation,
   listOllamaInstalledModels,
+  listOpenCodeModels,
+  createDeveloperSession,
+  streamDeveloperPrompt,
 } from "@/lib/chatApi";
 
 export const PERSONAL_MODELS: KokonutModelOption[] = [
@@ -129,8 +132,21 @@ function getGreeting(): string {
   return "Good evening, Sharon";
 }
 
-const LAUGH_REGEX = /\b(haha|hehe|lol|lmao|funny|joke|hilarious)\b|[😂🤣😄😆]/i;
+const LAUGH_REGEX = /\b(haha|hehe|lol|lmao|funny|joke|hilarious|tell me a joke)\b|[😂🤣😄😆]/i;
 const HAPPY_REGEX = /\b(good morning|thank you|thanks)\b/i;
+const SURPRISED_REGEX = /\b(whoa|what\?!|no way|omg)\b|!!/i;
+const ANGRY_REGEX = /\b(stop it|useless|stupid|hate|angry)\b/i;
+const SAD_REGEX = /\b(sorry|sad|i'm tired|bad day)\b|😢/i;
+const MOOD_TAG_REGEX = /^\[mood:(happy|laugh|surprised|angry|sad|neutral)\]\s*/i;
+
+function detectRequestedMood(text: string): LeviExpression | null {
+  if (/\b(be|act|look|get|show)\s+(angry|mad|furious)\b/i.test(text)) return "angry";
+  if (/\b(be|act|look|get|show)\s+(sad|upset|cry)\b/i.test(text)) return "sad";
+  if (/\b(be|act|look|get|show)\s+(surprised|shocked)\b/i.test(text)) return "surprised";
+  if (/\b(be|act|look|smile|happy)\b/i.test(text)) return "happy";
+  if (/\b(laugh|lol|joke)\b/i.test(text)) return "laugh";
+  return null;
+}
 
 function groupConversationsByDate(list: ConversationSummary[]) {
   const now = new Date();
@@ -222,30 +238,59 @@ export function ChatContainer({
   const syncOllamaModels = useCallback(async () => {
     setIsRefreshingModels(true);
     try {
-      const installed = await listOllamaInstalledModels();
-      if (!installed || installed.length === 0) return;
+      const [ollamaRes, ocRes] = await Promise.allSettled([
+        listOllamaInstalledModels(),
+        listOpenCodeModels(),
+      ]);
       const merged: KokonutModelOption[] = [...PERSONAL_MODELS];
-      for (const modelId of installed) {
-        if (!merged.some((m) => m.id === modelId)) {
-          merged.push({
-            id: modelId,
-            name: modelId,
-            description: modelId.includes("cloud")
-              ? "Ollama · Cloud"
-              : "Local Ollama",
-            group: "Local · Ollama",
-            efforts: [
-              { id: "low", label: "Fast", hint: "Concise direct answers." },
-              { id: "medium", label: "Balanced", hint: "Default reasoning depth." },
-              { id: "high", label: "Deep", hint: "Extended chain-of-thought." },
-            ],
-            defaultEffort: "medium",
-          });
+
+      if (ollamaRes.status === "fulfilled" && ollamaRes.value?.length) {
+        for (const modelId of ollamaRes.value) {
+          if (!merged.some((m) => m.id === modelId)) {
+            merged.push({
+              id: modelId,
+              name: modelId,
+              description: modelId.includes("cloud")
+                ? "Ollama · Cloud"
+                : "Local Ollama",
+              group: "Local · Ollama",
+              efforts: [
+                { id: "low", label: "Fast", hint: "Concise direct answers." },
+                { id: "medium", label: "Balanced", hint: "Default reasoning depth." },
+                { id: "high", label: "Deep", hint: "Extended chain-of-thought." },
+              ],
+              defaultEffort: "medium",
+            });
+          }
         }
       }
+
+      if (ocRes.status === "fulfilled" && ocRes.value?.length) {
+        for (const m of ocRes.value) {
+          if (m.is_local) continue;
+          const ocId = `opencode:${m.provider_id}/${m.model_id}`;
+          if (!merged.some((x) => x.id === ocId)) {
+            merged.push({
+              id: ocId,
+              name: m.name,
+              description: `OpenCode · ${m.provider_name}`,
+              group: "OpenCode Models",
+              providerID: m.provider_id,
+              modelID: m.model_id,
+              efforts: [
+                { id: "low", label: "Fast", hint: "Concise direct answers." },
+                { id: "medium", label: "Balanced", hint: "Default reasoning depth." },
+                { id: "high", label: "Deep", hint: "Extended chain-of-thought." },
+              ],
+              defaultEffort: "medium",
+            });
+          }
+        }
+      }
+
       setAvailableModels(merged);
     } catch {
-      // Keep default PERSONAL_MODELS if Ollama is unreachable
+      // Keep default PERSONAL_MODELS if discovery fails
     } finally {
       setIsRefreshingModels(false);
     }
@@ -266,11 +311,38 @@ export function ChatContainer({
 
   const [isStreaming, setIsStreaming] = useState(false);
   const [isComposerFocused, setIsComposerFocused] = useState(false);
-  const [isHappyPulse, setIsHappyPulse] = useState(true);
-  const [isLaughPulse, setIsLaughPulse] = useState(false);
+  const [isRecording, setIsRecording] = useState(false);
+  const [micVolume, setMicVolume] = useState<number | undefined>(undefined);
+  const [reaction, setReaction] = useState<{
+    expr: LeviExpression;
+    sticky?: boolean;
+  } | null>({ expr: "happy" });
+  const reactionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [health, setHealth] = useState<HealthStatus | null>(null);
 
+  const triggerReaction = useCallback(
+    (expr: LeviExpression, sticky = false) => {
+      if (reactionTimerRef.current) {
+        clearTimeout(reactionTimerRef.current);
+        reactionTimerRef.current = null;
+      }
+      setReaction({ expr, sticky });
+      if (!sticky) {
+        reactionTimerRef.current = setTimeout(() => {
+          setReaction(null);
+        }, 1500);
+      }
+    },
+    []
+  );
+
+  const clearStickyReaction = useCallback(() => {
+    setReaction((prev) => (prev?.sticky ? null : prev));
+  }, []);
+
   const activeRequestIdRef = useRef<string | null>(null);
+  const aiMoodRef = useRef<LeviExpression | "neutral" | null>(null);
+  const requestedMoodRef = useRef<LeviExpression | null>(null);
   const sendingGuardRef = useRef(false);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const responseEndRef = useRef<HTMLDivElement | null>(null);
@@ -281,7 +353,7 @@ export function ChatContainer({
 
   // Brief happy greeting pulse on initial mount
   useEffect(() => {
-    const t = setTimeout(() => setIsHappyPulse(false), 1800);
+    const t = setTimeout(() => setReaction(null), 1800);
     return () => clearTimeout(t);
   }, []);
 
@@ -367,10 +439,9 @@ export function ChatContainer({
     setMessages([]);
     setInput("");
     setAttachments([]);
-    setIsHappyPulse(true);
-    setTimeout(() => setIsHappyPulse(false), 1500);
+    triggerReaction("happy");
     setFocusSignal((s) => s + 1);
-  }, [isStreaming]);
+  }, [isStreaming, triggerReaction]);
 
   useEffect(() => {
     registerActions?.({
@@ -415,76 +486,189 @@ export function ChatContainer({
 
     const startedAt = performance.now();
     let chunkCount = 0;
+    let rawBuffer = "";
+    let moodParsed = false;
+    aiMoodRef.current = null;
 
     const apiMessages = baseHistory.map((m) => ({
       role: m.role,
       content: m.content,
     }));
 
-    try {
-      await streamChatMessage(
-        selectedModelId,
-        apiMessages,
-        requestId,
-        (chunk) => {
-          if (chunk.error) {
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantPlaceholderId
-                  ? {
-                      ...m,
-                      content:
-                        m.content +
-                        (m.content ? "\n\n" : "") +
-                        `[Error: ${chunk.error}]`,
-                    }
-                  : m
-              )
-            );
-          } else if (chunk.delta) {
-            chunkCount += 1;
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantPlaceholderId
-                  ? { ...m, content: m.content + chunk.delta }
-                  : m
-              )
-            );
-          }
+    const handleIncomingDelta = (delta: string) => {
+      chunkCount += 1;
+      rawBuffer += delta;
 
-          if (chunk.done) {
-            const elapsedSec = Math.max(
-              0.1,
-              (performance.now() - startedAt) / 1000
-            );
-            if (chunkCount > 0) {
-              const tokPerSec = (chunkCount / elapsedSec).toFixed(1);
-              setMsgMetrics((prev) => ({
-                ...prev,
-                [assistantPlaceholderId]: `${tokPerSec} tok/s · ${elapsedSec.toFixed(1)}s`,
-              }));
-            }
-            setIsStreaming(false);
-            activeRequestIdRef.current = null;
-            setMessages((curr) => {
-              const last = curr[curr.length - 1];
-              if (last?.role === "assistant" && LAUGH_REGEX.test(last.content)) {
-                setIsLaughPulse(true);
-                setTimeout(() => setIsLaughPulse(false), 1500);
-              } else {
-                setIsHappyPulse(true);
-                setTimeout(() => setIsHappyPulse(false), 1500);
-              }
-              return curr;
-            });
-            fetchConversationsList();
-          }
-        },
-        targetConvId,
-        userMessageId
+      if (!moodParsed) {
+        const match = rawBuffer.match(MOOD_TAG_REGEX);
+        if (match) {
+          const rawMood = match[1].toLowerCase();
+          aiMoodRef.current =
+            rawMood === "neutral" ? "neutral" : (rawMood as LeviExpression);
+          rawBuffer = rawBuffer.slice(match[0].length);
+          moodParsed = true;
+        } else if (
+          rawBuffer.startsWith("[") &&
+          rawBuffer.length < 20 &&
+          !rawBuffer.includes("]")
+        ) {
+          return;
+        } else {
+          moodParsed = true;
+        }
+      }
+
+      const visibleContent = rawBuffer;
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === assistantPlaceholderId
+            ? { ...m, content: visibleContent }
+            : m
+        )
       );
+    };
+
+    const handleStreamDone = () => {
+      if (!moodParsed && rawBuffer.length > 0) {
+        const match = rawBuffer.match(MOOD_TAG_REGEX);
+        if (match) {
+          const rawMood = match[1].toLowerCase();
+          aiMoodRef.current =
+            rawMood === "neutral" ? "neutral" : (rawMood as LeviExpression);
+          rawBuffer = rawBuffer.slice(match[0].length);
+        }
+        moodParsed = true;
+        const finalVisible = rawBuffer;
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === assistantPlaceholderId
+              ? { ...m, content: finalVisible }
+              : m
+          )
+        );
+      }
+
+      const elapsedSec = Math.max(0.1, (performance.now() - startedAt) / 1000);
+      if (chunkCount > 0) {
+        const tokPerSec = (chunkCount / elapsedSec).toFixed(1);
+        setMsgMetrics((prev) => ({
+          ...prev,
+          [assistantPlaceholderId]: `${tokPerSec} tok/s · ${elapsedSec.toFixed(1)}s`,
+        }));
+      }
+      setIsStreaming(false);
+      activeRequestIdRef.current = null;
+      setMessages((curr) => {
+        const last = curr[curr.length - 1];
+        const resolvedMood =
+          aiMoodRef.current && aiMoodRef.current !== "neutral"
+            ? aiMoodRef.current
+            : requestedMoodRef.current
+              ? requestedMoodRef.current
+              : aiMoodRef.current === "neutral"
+                ? "happy"
+                : null;
+
+        if (resolvedMood) {
+          triggerReaction(resolvedMood, resolvedMood === "sad");
+        } else if (
+          last?.role === "assistant" &&
+          LAUGH_REGEX.test(last.content)
+        ) {
+          triggerReaction("laugh");
+        } else if (
+          last?.role === "assistant" &&
+          !last.content.startsWith("[Error:") &&
+          !last.content.startsWith("[Request failed:")
+        ) {
+          triggerReaction("happy");
+        }
+        return curr;
+      });
+      fetchConversationsList();
+    };
+
+    try {
+      if (selectedModelId.startsWith("opencode:")) {
+        const ocSpec = selectedModelId.slice("opencode:".length);
+        const [providerID, ...rest] = ocSpec.split("/");
+        const modelID = rest.join("/");
+        const session = await createDeveloperSession("Personal Chat");
+        const lastUser = baseHistory[baseHistory.length - 1]?.content || "";
+        const personalPrompt =
+          `[System: You are LEVIATHAN, a concise personal AI assistant. Do NOT edit files or run coding tools. Begin your reply with one tag: [mood:happy], [mood:laugh], [mood:surprised], [mood:sad], [mood:angry], or [mood:neutral].]\n\n` +
+          lastUser;
+
+        await streamDeveloperPrompt(
+          session.id,
+          personalPrompt,
+          (ev) => {
+            if (ev.type === "text_delta") {
+              handleIncomingDelta(ev.delta);
+            } else if (ev.type === "error") {
+              const isSoft = /timeout|not installed|cancel|abort/i.test(
+                ev.message
+              );
+              triggerReaction(isSoft ? "sad" : "angry", isSoft);
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === assistantPlaceholderId
+                    ? {
+                        ...m,
+                        content:
+                          m.content +
+                          (m.content ? "\n\n" : "") +
+                          `[Error: ${ev.message}]`,
+                      }
+                    : m
+                )
+              );
+            } else if (ev.type === "done") {
+              handleStreamDone();
+            }
+          },
+          { providerID, modelID }
+        );
+      } else {
+        await streamChatMessage(
+          selectedModelId,
+          apiMessages,
+          requestId,
+          (chunk) => {
+            if (chunk.error) {
+              const isSoft = /timeout|not installed|cancel|abort/i.test(
+                chunk.error
+              );
+              triggerReaction(isSoft ? "sad" : "angry", isSoft);
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === assistantPlaceholderId
+                    ? {
+                        ...m,
+                        content:
+                          m.content +
+                          (m.content ? "\n\n" : "") +
+                          `[Error: ${chunk.error}]`,
+                      }
+                    : m
+                )
+              );
+            } else if (chunk.delta) {
+              handleIncomingDelta(chunk.delta);
+            }
+
+            if (chunk.done) {
+              handleStreamDone();
+            }
+          },
+          targetConvId,
+          userMessageId
+        );
+      }
     } catch (err) {
       const errText = err instanceof Error ? err.message : String(err);
+      const isSoft = /timeout|not installed|cancel|abort/i.test(errText);
+      triggerReaction(isSoft ? "sad" : "angry", isSoft);
       setMessages((prev) =>
         prev.map((m) =>
           m.id === assistantPlaceholderId
@@ -511,6 +695,12 @@ export function ChatContainer({
 
     // Synchronous lock prevents duplicate user messages before async state settles
     sendingGuardRef.current = true;
+    clearStickyReaction();
+    requestedMoodRef.current = detectRequestedMood(rawText);
+    if (isRecording) {
+      setIsRecording(false);
+      setMicVolume(undefined);
+    }
     setIsStreaming(true);
 
     const attachmentContext =
@@ -562,12 +752,16 @@ export function ChatContainer({
     if (!overrideText) setInput("");
     setAttachments([]);
 
-    if (LAUGH_REGEX.test(rawText)) {
-      setIsLaughPulse(true);
-      setTimeout(() => setIsLaughPulse(false), 1500);
-    } else if (overrideText || HAPPY_REGEX.test(rawText)) {
-      setIsHappyPulse(true);
-      setTimeout(() => setIsHappyPulse(false), 1500);
+    if (ANGRY_REGEX.test(rawText)) {
+      triggerReaction("angry");
+    } else if (SAD_REGEX.test(rawText)) {
+      triggerReaction("sad", true);
+    } else if (LAUGH_REGEX.test(rawText)) {
+      triggerReaction("laugh");
+    } else if (overrideText || SURPRISED_REGEX.test(rawText)) {
+      triggerReaction("surprised");
+    } else if (HAPPY_REGEX.test(rawText)) {
+      triggerReaction("happy");
     }
 
     await streamAssistantForMessages(
@@ -596,6 +790,7 @@ export function ChatContainer({
   const handleCopyMessage = (id: string, text: string) => {
     navigator.clipboard?.writeText(text).catch(() => {});
     setCopiedMsgId(id);
+    triggerReaction("happy");
     setTimeout(() => setCopiedMsgId(null), 1600);
   };
 
@@ -605,6 +800,7 @@ export function ChatContainer({
       activeRequestIdRef.current = null;
       setIsStreaming(false);
       sendingGuardRef.current = false;
+      triggerReaction("sad", true);
     }
   };
 
@@ -840,23 +1036,27 @@ export function ChatContainer({
   const lastMsg = messages[messages.length - 1];
   const isWaitingFirstToken =
     isStreaming &&
-    lastMsg?.role === "assistant" &&
-    lastMsg.content.length === 0;
+    (!lastMsg || lastMsg.role !== "assistant" || lastMsg.content.length === 0);
   const isActivelySpeaking =
     isStreaming &&
     lastMsg?.role === "assistant" &&
     lastMsg.content.length > 0;
 
-  const leviState: LeviState =
+  const isUserTyping =
+    !isStreaming && (isComposerFocused || input.trim().length > 0);
+
+  const leviState: LeviExpression =
     health?.healthy === false
-      ? "offline"
+      ? "angry"
       : isWaitingFirstToken
-        ? "thinking"
+        ? "typing"
         : isActivelySpeaking
-          ? "speaking"
-          : isComposerFocused || input.trim().length > 0
-            ? "listening"
-            : "idle";
+          ? "talking"
+          : reaction
+            ? reaction.expr
+            : isRecording || isUserTyping
+              ? "listening"
+              : "idle";
 
   return (
     <div className="flex h-full w-full overflow-hidden bg-[#000000] text-zinc-100">
@@ -955,41 +1155,52 @@ export function ChatContainer({
           )}
         </div>
 
-        {/* Permanent Center Stage */}
-        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-5 py-2">
+        {/* Permanent Center Stage: Fixed Orb at ~36% + Scrollable Chat Underneath */}
+        <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
           {loadingMessages ? (
-            <div className="text-xs text-zinc-500">Loading session...</div>
+            <div className="m-auto text-xs text-zinc-500">Loading session...</div>
           ) : (
             <>
-              {/* Above the Orb: Greeting OR Subtle User Prompt Pill */}
-              {messages.length === 0 ? (
-                <div className="text-center">
-                  <h1 className="text-lg font-semibold tracking-tight text-zinc-100">
-                    {getGreeting()}
-                  </h1>
-                </div>
-              ) : (
-                latestUserMsg && (
-                  <div
-                    className="max-w-[560px] truncate rounded-full border border-white/[0.08] bg-[#0B0D12] px-4 py-1.5 text-xs text-zinc-300"
-                    title={latestUserMsg.content}
-                  >
-                    {latestUserMsg.content}
+              {/* Fixed Orb Stage anchored at top-[36%] (never moves vertically) */}
+              <div className="pointer-events-none absolute top-[36%] left-1/2 z-20 flex -translate-x-1/2 -translate-y-1/2 flex-col items-center gap-4">
+                {/* Above the Orb: Greeting OR Subtle User Prompt Pill */}
+                {messages.length === 0 ? (
+                  <div className="pointer-events-auto text-center">
+                    <h1 className="text-lg font-semibold tracking-tight text-zinc-100">
+                      {getGreeting()}
+                    </h1>
                   </div>
-                )
-              )}
+                ) : (
+                  latestUserMsg && (
+                    <div
+                      className="pointer-events-auto max-w-[560px] truncate rounded-full border border-white/[0.08] bg-[#0B0D12] px-4 py-1.5 text-xs text-zinc-300"
+                      title={latestUserMsg.content}
+                    >
+                      {latestUserMsg.content}
+                    </div>
+                  )
+                )}
 
-              {/* Permanent Centerpiece ~200px Interactive Levi Orb */}
-              <LeviCompanion
-                variant="hero"
-                state={leviState}
-                happy={isHappyPulse}
-                laugh={isLaughPulse}
-                inputLength={input.length}
-                onClick={() => setFocusSignal((s) => s + 1)}
-              />
+                {/* Permanent Centerpiece ~200px Interactive Levi Orb */}
+                <div className="pointer-events-auto">
+                  <LeviCompanion
+                    variant="hero"
+                    state={leviState}
+                    isMicActive={isRecording}
+                    isComposerActive={isUserTyping}
+                    isComposerFocused={isUserTyping}
+                    inputLength={input.length}
+                    composerLength={input.length}
+                    audioVolume={micVolume}
+                    speakingText={latestAssistantMsg?.content ?? ""}
+                    onOrbInteract={clearStickyReaction}
+                  />
+                </div>
+              </div>
 
-              {/* Directly Below the Orb: Quick Prompts OR Live Editorial Subtitle Output */}
+              {/* Scrollable Chat Layer underneath with top fade & pt-[52vh] */}
+              <div className="relative z-10 flex-1 overflow-y-auto px-2 pt-[52vh] pb-6 [mask-image:linear-gradient(to_bottom,transparent_0%,transparent_44%,black_52%,black_100%)]">
+                <div className="mx-auto w-full max-w-[640px]">
               {messages.length === 0 ? (
                 <div className="mx-auto mt-1 flex max-w-[640px] flex-wrap items-center justify-center gap-2.5">
                   {QUICK_PROMPTS.map((item) => {
@@ -1072,6 +1283,8 @@ export function ChatContainer({
                   )}
                 </div>
               )}
+                </div>
+              </div>
             </>
           )}
         </div>
@@ -1102,13 +1315,28 @@ export function ChatContainer({
             accent="personal"
             obsidianSurface
             showMicPlaceholder
+            isRecording={isRecording}
+            onMicClick={() => {
+              clearStickyReaction();
+              setIsRecording((prev) => {
+                const next = !prev;
+                setMicVolume(next ? 0.25 : undefined);
+                return next;
+              });
+            }}
             focusSignal={focusSignal}
-            onFocusChange={setIsComposerFocused}
+            onFocusChange={(focused) => {
+              setIsComposerFocused(focused);
+              if (focused) clearStickyReaction();
+            }}
             models={availableModels}
             onRefreshModels={syncOllamaModels}
             isRefreshingModels={isRefreshingModels}
             selectedModel={modelSelection}
             onModelChange={(sel) => {
+              if (sel.model !== selectedModelId) {
+                triggerReaction("surprised");
+              }
               setInternalModel(sel);
               onSelectModel?.(sel.model);
             }}
@@ -1116,7 +1344,10 @@ export function ChatContainer({
             contextLimit={16384}
             slashCommands={slashCommands}
             attachments={attachments}
-            onAttachFile={(att) => setAttachments((prev) => [...prev, att])}
+            onAttachFile={(att) => {
+              triggerReaction("surprised");
+              setAttachments((prev) => [...prev, att]);
+            }}
             onRemoveAttachment={(id) =>
               setAttachments((prev) => prev.filter((a) => a.id !== id))
             }

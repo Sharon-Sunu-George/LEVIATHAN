@@ -1,5 +1,39 @@
+import re
 from dataclasses import dataclass
 from core.gateway.base import ChatMessage
+
+MOOD_TAG_PATTERN = re.compile(r"^\[mood:(happy|laugh|surprised|sad|angry|neutral)\]\s*", re.IGNORECASE)
+
+
+def classify_mood(user_prompt: str, assistant_text: str) -> str:
+    """Fast (<1ms) rule-based sentiment classifier for (user_prompt, assistant_text)."""
+    u = user_prompt or ""
+    a = assistant_text or ""
+    combined = f"{u}\n{a}"
+
+    # 1. Explicit user emotion requests take highest priority
+    if re.search(r"\b(be|act|look|get|show)\s+(angry|mad|furious)\b", u, re.IGNORECASE):
+        return "angry"
+    if re.search(r"\b(be|act|look|get|show)\s+(sad|upset|cry)\b", u, re.IGNORECASE):
+        return "sad"
+    if re.search(r"\b(be|act|look|get|show)\s+(surprised|shocked)\b", u, re.IGNORECASE):
+        return "surprised"
+    if re.search(r"\b(laugh|lol|joke)\b", u, re.IGNORECASE):
+        return "laugh"
+    if re.search(r"\b(be|act|look|smile|happy)\b", u, re.IGNORECASE):
+        return "happy"
+
+    # 2. Content sentiment / punctuation cues
+    if re.search(r"\b(angry|furious|danger|critical error|warning|frustrat\w*|stop it|useless|stupid|hate)\b", combined, re.IGNORECASE):
+        return "angry"
+    if re.search(r"\b(sorry|unfortunately|sad|tired|stress\w*|apolog\w*|regret|bad day)\b|😢", combined, re.IGNORECASE):
+        return "sad"
+    if re.search(r"\b(haha|hehe|lol|lmao|funny|joke|punchline|hilarious)\b|[😂🤣😄😆]", combined, re.IGNORECASE):
+        return "laugh"
+    if re.search(r"\b(whoa|incredible|plot twist|shocking|omg|no way)\b|!!", combined, re.IGNORECASE):
+        return "surprised"
+
+    return "happy"
 
 
 @dataclass
@@ -18,6 +52,11 @@ class PersonaConfig:
             f"You must always identify yourself as {self.name}. Never refer to yourself as Qwen, Gemma, Llama, or any other base model family.",
             f"Your underlying model architecture is '{model_name}'. If the user specifically asks what model, engine, or architecture powers you, answer honestly that you are powered by {model_name}.",
             f"Demeanor and communication style: {self.tone}.",
+            "Begin every response with one tag: [mood:happy], [mood:laugh], [mood:surprised], [mood:sad], [mood:angry], or [mood:neutral]. If the user asks you to act, show, or express a specific emotion (e.g. 'be angry', 'look sad', 'act surprised', 'laugh', 'smile'), adopt that persona and ALWAYS output the matching [mood:...] tag. Never explain or mention this tag.\n"
+            "Examples:\n"
+            "User: Tell me a joke -> [mood:laugh] Why do programmers prefer dark mode? Because light attracts bugs!\n"
+            "User: Be angry -> [mood:angry] I am furious right now! Don't test my patience.\n"
+            "User: Look sad -> [mood:sad] I'm really sorry to hear that. Things feel heavy right now.",
         ]
         if self.custom_instructions:
             prompt_lines.append(f"Additional instructions: {self.custom_instructions}")

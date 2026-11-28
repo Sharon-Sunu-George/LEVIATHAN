@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, State};
 use tauri::ipc::Channel;
-use tauri::State;
 use tauri_plugin_dialog::DialogExt;
 
 use crate::backend::BackendManager;
@@ -539,9 +539,11 @@ pub async fn check_opencode_health(
 /// Start OpenCode server if not already running, and await readiness
 #[tauri::command]
 pub async fn ensure_opencode_started(
+    app: AppHandle,
     directory: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<OpenCodeHealthStatus, String> {
+    state.opencode.set_app_handle(app.clone());
     if let Err(e) = state
         .opencode
         .ensure_started_in(directory.as_deref())

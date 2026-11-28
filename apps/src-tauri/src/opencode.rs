@@ -1,9 +1,10 @@
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenCodeHealthStatus {
@@ -12,6 +13,13 @@ pub struct OpenCodeHealthStatus {
     pub port: u16,
     pub managed: bool,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenCodeLogLine {
+    pub stream: String,
+    pub line: String,
+    pub ts: u64,
 }
 
 #[cfg(windows)]
@@ -119,6 +127,7 @@ pub struct OpenCodeManager {
     server_password: Arc<Mutex<Option<String>>>,
     recent_logs: Arc<Mutex<Vec<String>>>,
     last_error: Arc<Mutex<Option<String>>>,
+    app_handle: Arc<Mutex<Option<AppHandle>>>,
     pub hostname: String,
     pub port: u16,
 }
@@ -132,6 +141,7 @@ impl Default for OpenCodeManager {
             server_password: Arc::new(Mutex::new(None)),
             recent_logs: Arc::new(Mutex::new(Vec::new())),
             last_error: Arc::new(Mutex::new(None)),
+            app_handle: Arc::new(Mutex::new(None)),
             hostname: "127.0.0.1".to_string(),
             port: 4096,
         }
@@ -142,6 +152,12 @@ impl OpenCodeManager {
     #[allow(dead_code)]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Store the Tauri AppHandle so stdout/stderr log lines can be emitted
+    /// to the frontend as `opencode-log` events.
+    pub fn set_app_handle(&self, app: AppHandle) {
+        *self.app_handle.lock().unwrap() = Some(app);
     }
 
     /// Build an enriched PATH containing user-level OpenCode and npm bin directories
@@ -453,50 +469,57 @@ impl OpenCodeManager {
         let log_file_path = std::env::temp_dir().join("opencode-server.log");
         let _ = std::fs::write(&log_file_path, "");
 
-        let stderr = child.stderr.take();
+        let log_path = log_file_path.clone();
         let logs_arc = self.recent_logs.clone();
-        let log_path_err = log_file_path.clone();
-        if let Some(err_pipe) = stderr {
-            std::thread::spawn(move || {
-                use std::io::Write;
-                let reader = BufReader::new(err_pipe);
-                for line in reader.lines().map_while(Result::ok) {
-                    if let Ok(mut f) = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&log_path_err)
-                    {
-                        let _ = writeln!(f, "[stderr] {}", line);
-                    }
+        let app_handle = self.app_handle.lock().unwrap().clone();
+
+        let push_log: Arc<dyn Fn(String, String) + Send + Sync> =
+            Arc::new(move |stream: String, line: String| {
+                let _ = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&log_path)
+                    .and_then(|mut f| writeln!(f, "[{}] {}", stream, line));
+                {
                     let mut buffer = logs_arc.lock().unwrap();
                     if buffer.len() > 50 {
                         buffer.remove(0);
                     }
-                    buffer.push(line);
+                    buffer.push(line.clone());
+                }
+                if let Some(app) = app_handle.as_ref() {
+                    let _ = app.emit(
+                        "opencode-log",
+                        OpenCodeLogLine {
+                            stream,
+                            line,
+                            ts: SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_millis())
+                                .unwrap_or(0) as u64,
+                        },
+                    );
+                }
+            });
+
+        let stderr = child.stderr.take();
+        if let Some(err_pipe) = stderr {
+            let push_log = push_log.clone();
+            std::thread::spawn(move || {
+                let reader = BufReader::new(err_pipe);
+                for line in reader.lines().map_while(Result::ok) {
+                    push_log("stderr".to_string(), line);
                 }
             });
         }
 
         let stdout = child.stdout.take();
-        let logs_arc_stdout = self.recent_logs.clone();
-        let log_path_out = log_file_path;
         if let Some(out_pipe) = stdout {
+            let push_log = push_log.clone();
             std::thread::spawn(move || {
-                use std::io::Write;
                 let reader = BufReader::new(out_pipe);
                 for line in reader.lines().map_while(Result::ok) {
-                    if let Ok(mut f) = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&log_path_out)
-                    {
-                        let _ = writeln!(f, "[stdout] {}", line);
-                    }
-                    let mut buffer = logs_arc_stdout.lock().unwrap();
-                    if buffer.len() > 50 {
-                        buffer.remove(0);
-                    }
-                    buffer.push(line);
+                    push_log("stdout".to_string(), line);
                 }
             });
         }
