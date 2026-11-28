@@ -304,27 +304,6 @@ export function LeviCompanion({
   const micVol =
     typeof audioLevel === "number" ? Math.max(0, Math.min(1, audioLevel)) : 0;
 
-  const rimDuration =
-    state === "thinking" || state === "speaking" || isLaughing
-      ? 3
-      : state === "listening"
-        ? 8
-        : 14;
-
-  const rimOpacity =
-    state === "offline"
-      ? 0.35
-      : state === "listening"
-        ? Math.min(1, 0.8 + micVol * 0.2)
-        : state === "thinking" || state === "speaking" || isLaughing
-          ? 1
-          : 0.8;
-
-  const rimGradient =
-    state === "offline"
-      ? "conic-gradient(from 0deg, #92400e, #475569, #b45309, #334155, #92400e)"
-      : "conic-gradient(from 0deg, #2563EB, #7C3AED, #06B6D4, #d946ef, #10b981, #2563EB)";
-
   const hasActiveMouth =
     state === "speaking" ||
     state === "listening" ||
@@ -390,46 +369,68 @@ export function LeviCompanion({
         className
       )}
     >
-      {/* Outer Ambient Halo */}
+      {/* Continuous Rotating Bloom Aura */}
       <motion.div
         animate={{
           rotate: 360,
-          opacity: isHero ? rimOpacity * 0.52 : rimOpacity * 0.4,
-          scale:
-            state === "thinking" || state === "speaking" || isLaughing
-              ? [1, 1.07, 1]
-              : 1,
+          opacity:
+            state === "offline"
+              ? 0.25
+              : isHero
+                ? 0.9
+                : 0.45,
         }}
         transition={{
-          rotate: { duration: rimDuration, repeat: Infinity, ease: "linear" },
-          scale:
-            state === "thinking" || state === "speaking" || isLaughing
-              ? { duration: 1.5, repeat: Infinity, ease: "easeInOut" }
-              : { duration: 0.2 },
-          opacity: { duration: 0.2 },
+          rotate: {
+            duration:
+              state === "thinking" || state === "speaking" || isLaughing
+                ? 1.5
+                : 4.5,
+            repeat: Infinity,
+            ease: "linear",
+          },
+          opacity: { duration: 0.25 },
         }}
-        style={{ background: rimGradient }}
+        style={{
+          background:
+            state === "offline"
+              ? "conic-gradient(from 0deg, #78350f, #334155, #92400e, #1e293b, #78350f)"
+              : "conic-gradient(from 0deg, #00F0FF 0deg, #3B82F6 90deg, #8B5CF6 180deg, #EC4899 250deg, #06B6D4 310deg, #00F0FF 360deg)",
+        }}
         className={cn(
           "pointer-events-none absolute rounded-full",
-          isHero ? "-inset-4 blur-[32px]" : "-inset-0.5 blur-[4px]"
+          isHero ? "-inset-6 blur-2xl" : "-inset-1 blur-[5px]"
         )}
       />
 
-      {/* Crisp Rotating Iridescent Rim */}
+      {/* Crisp Hugging Luminous Edge Ring */}
       <motion.div
-        animate={{ rotate: 360, opacity: rimOpacity }}
+        animate={{
+          rotate: 360,
+          opacity: state === "offline" ? 0.35 : 1,
+        }}
         transition={{
-          rotate: { duration: rimDuration, repeat: Infinity, ease: "linear" },
+          rotate: {
+            duration:
+              state === "thinking" || state === "speaking" || isLaughing
+                ? 1.2
+                : 3.2,
+            repeat: Infinity,
+            ease: "linear",
+          },
           opacity: { duration: 0.2 },
         }}
-        style={{ background: rimGradient }}
+        style={{
+          background:
+            state === "offline"
+              ? "conic-gradient(from 0deg, #92400e, #475569, #b45309, #334155, #92400e)"
+              : "conic-gradient(from 0deg, #E0F2FE 0deg, #00F0FF 35deg, #3B82F6 115deg, #8B5CF6 200deg, #EC4899 275deg, #06B6D4 330deg, #E0F2FE 360deg)",
+        }}
         className={cn(
-          "pointer-events-none absolute inset-0 rounded-full",
-          isHero ? "p-[2.5px]" : "p-[1.5px]"
+          "pointer-events-none absolute rounded-full",
+          isHero ? "-inset-[3px]" : "-inset-[1.5px]"
         )}
-      >
-        <div className="h-full w-full rounded-full bg-[#030407]" />
-      </motion.div>
+      />
 
       {/* Glossy Obsidian Sphere Core */}
       <div

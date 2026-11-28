@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { AnimatePresence, motion } from "motion/react";
 import { ArrowUp, Mic, Paperclip, Slash, Square, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useAutoResizeTextarea } from "@/hooks/use-auto-resize-textarea";
@@ -44,6 +45,9 @@ interface AIInputSelectorProps {
   focusSignal?: number;
   showMicPlaceholder?: boolean;
   obsidianSurface?: boolean;
+  developerPill?: boolean;
+  onRefreshModels?: () => void;
+  isRefreshingModels?: boolean;
   className?: string;
 }
 
@@ -69,6 +73,9 @@ export function AIInputSelector({
   focusSignal,
   showMicPlaceholder = false,
   obsidianSurface = false,
+  developerPill = false,
+  onRefreshModels,
+  isRefreshingModels = false,
   className,
 }: AIInputSelectorProps) {
   const { textareaRef, adjustHeight } = useAutoResizeTextarea({
@@ -78,6 +85,10 @@ export function AIInputSelector({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const submitLockRef = useRef(false);
   const [slashIndex, setSlashIndex] = useState(0);
+  const [isFocused, setIsFocused] = useState(false);
+
+  const isMultiline = value.includes("\n") || value.length > 52;
+  const isRimActive = isFocused || value.trim().length > 0;
 
   useEffect(() => {
     if (focusSignal && focusSignal > 0) {
@@ -105,8 +116,8 @@ export function AIInputSelector({
 
   const filteredCommands = showSlashMenu
     ? slashCommands.filter((c) =>
-        c.command.toLowerCase().includes(value.toLowerCase())
-      )
+      c.command.toLowerCase().includes(value.toLowerCase())
+    )
     : [];
 
   const applySlashCommand = (cmd: SlashCommandOption) => {
@@ -200,17 +211,307 @@ export function AIInputSelector({
         </div>
       )}
 
+      {obsidianSurface ? (
+        <div className="flex flex-col gap-1.5">
+          {attachments.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 px-1">
+              {attachments.map((att) => (
+                <span
+                  key={att.id}
+                  className="inline-flex items-center gap-1 rounded-full border border-white/[0.1] bg-[#0D1017] px-2.5 py-0.5 font-mono text-[11px] text-zinc-200"
+                >
+                  <span className="max-w-[160px] truncate">{att.name}</span>
+                  {onRemoveAttachment && (
+                    <button
+                      type="button"
+                      onClick={() => onRemoveAttachment(att.id)}
+                      className="rounded p-0.5 text-zinc-400 hover:text-white cursor-pointer"
+                      aria-label={`Remove ${att.name}`}
+                    >
+                      <X className="h-2.5 w-2.5" />
+                    </button>
+                  )}
+                </span>
+              ))}
+            </div>
+          )}
+
+          <div className="relative mx-auto w-full max-w-[660px]">
+            <AnimatePresence>
+              {isRimActive && (
+                <motion.div
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 0.35 }}
+                  exit={{ opacity: 0 }}
+                  transition={{ duration: 0.15, ease: "easeOut" }}
+                  style={{
+                    background:
+                      "linear-gradient(90deg, #00F0FF, #3B82F6, #8B5CF6, #EC4899, #06B6D4)",
+                  }}
+                  className={cn(
+                    "pointer-events-none absolute -inset-1 blur-md",
+                    isMultiline ? "rounded-2xl" : "rounded-full"
+                  )}
+                />
+              )}
+            </AnimatePresence>
+
+            <div
+              className={cn(
+                "relative p-[1.5px] transition-all duration-150",
+                isMultiline ? "rounded-2xl" : "rounded-full",
+                isRimActive ? "bg-transparent" : "bg-white/[0.09]"
+              )}
+            >
+              {/* Dedicated clipped border layer so popovers can overflow freely */}
+              <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-[inherit]">
+                {isRimActive && (
+                  <motion.div
+                    initial={{ opacity: 0 }}
+                    animate={{ opacity: 1, rotate: 360 }}
+                    transition={{
+                      opacity: { duration: 0.15, ease: "easeOut" },
+                      rotate: { duration: 4, ease: "linear", repeat: Infinity },
+                    }}
+                    style={{
+                      background:
+                        "conic-gradient(from 0deg, #00F0FF, #3B82F6, #8B5CF6, #EC4899, #06B6D4, #00F0FF)",
+                    }}
+                    className="pointer-events-none absolute left-1/2 top-1/2 aspect-square w-[150%] -translate-x-1/2 -translate-y-1/2"
+                  />
+                )}
+              </div>
+
+              <div
+                className={cn(
+                  "relative z-10 flex min-h-[46px] w-full items-center gap-2 bg-[#0A0C10]/95 px-4 py-2 backdrop-blur-xl",
+                  isMultiline ? "rounded-[14.5px]" : "rounded-full"
+                )}
+              >
+              {onAttachFile && (
+                <>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    className="hidden"
+                    onChange={handleFileChange}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    disabled={disabled || isStreaming}
+                    title="Attach file context"
+                    className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-zinc-400 transition-colors hover:text-white disabled:opacity-40 cursor-pointer"
+                  >
+                    <Paperclip className="h-4 w-4" />
+                  </button>
+                </>
+              )}
+
+              <textarea
+                ref={textareaRef}
+                value={value}
+                onChange={(e) => {
+                  onChange(e.target.value);
+                  adjustHeight();
+                  setSlashIndex(0);
+                }}
+                onFocus={() => {
+                  setIsFocused(true);
+                  onFocusChange?.(true);
+                }}
+                onBlur={() => {
+                  setIsFocused(false);
+                  onFocusChange?.(false);
+                }}
+                onKeyDown={handleKeyDown}
+                disabled={disabled}
+                rows={1}
+                placeholder={placeholder}
+                className="max-h-[140px] flex-1 resize-none border-0 bg-transparent py-1 text-[14px] leading-snug text-white placeholder:text-zinc-500 focus:outline-none disabled:opacity-50"
+              />
+
+              <div className="flex shrink-0 items-center gap-1.5">
+                <AIModelSelector
+                  models={models}
+                  value={selectedModel}
+                  onChange={onModelChange}
+                  compact
+                />
+
+                <AIContextMeter
+                  segments={contextSegments}
+                  limit={contextLimit}
+                />
+
+                {showMicPlaceholder && (
+                  <button
+                    type="button"
+                    disabled
+                    title="Voice interaction — Phase 3"
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-full text-zinc-400/70 transition-colors hover:text-white cursor-not-allowed"
+                  >
+                    <Mic className="h-4 w-4" />
+                  </button>
+                )}
+
+                {isStreaming && onStop ? (
+                  <button
+                    type="button"
+                    onClick={onStop}
+                    title="Stop generation"
+                    className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-destructive/40 bg-destructive/20 text-destructive transition-colors hover:bg-destructive/30 cursor-pointer"
+                  >
+                    <Square className="h-3 w-3 fill-current" />
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={triggerSubmitOnce}
+                    disabled={!canSend}
+                    title="Send (Enter)"
+                    className={cn(
+                      "inline-flex h-8 w-8 items-center justify-center rounded-full transition-colors duration-150 cursor-pointer disabled:cursor-default",
+                      canSend
+                        ? "bg-white text-black hover:bg-zinc-200"
+                        : "bg-white/[0.08] text-zinc-500"
+                    )}
+                  >
+                    <ArrowUp className="h-4 w-4" />
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+          </div>
+        </div>
+      ) : developerPill ? (
+        <div className="mx-auto flex w-full max-w-[760px] flex-col gap-1.5">
+          {attachments.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 px-1">
+              {attachments.map((att) => (
+                <span
+                  key={att.id}
+                  className="inline-flex items-center gap-1 rounded-full border border-white/[0.08] bg-[#16181D] px-2.5 py-0.5 font-mono text-[11px] text-zinc-200"
+                >
+                  <span className="max-w-[160px] truncate">{att.name}</span>
+                  {onRemoveAttachment && (
+                    <button
+                      type="button"
+                      onClick={() => onRemoveAttachment(att.id)}
+                      className="rounded p-0.5 text-zinc-400 hover:text-white cursor-pointer"
+                      aria-label={`Remove ${att.name}`}
+                    >
+                      <X className="h-2.5 w-2.5" />
+                    </button>
+                  )}
+                </span>
+              ))}
+            </div>
+          )}
+
+          <div
+            className={cn(
+              "flex min-h-[48px] items-center gap-2 border border-white/[0.1] bg-[#12141A]/95 px-3.5 py-2 backdrop-blur-xl transition-colors duration-150 focus-within:border-emerald-400/40",
+              isMultiline ? "rounded-2xl" : "rounded-full"
+            )}
+          >
+            {onAttachFile && (
+              <>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  className="hidden"
+                  onChange={handleFileChange}
+                />
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={disabled || isStreaming}
+                  title="Attach file context"
+                  className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-zinc-400 transition-colors hover:text-white disabled:opacity-40 cursor-pointer"
+                >
+                  <Paperclip className="h-4 w-4" />
+                </button>
+              </>
+            )}
+
+            <textarea
+              ref={textareaRef}
+              value={value}
+              onChange={(e) => {
+                onChange(e.target.value);
+                adjustHeight();
+                setSlashIndex(0);
+              }}
+              onFocus={() => {
+                setIsFocused(true);
+                onFocusChange?.(true);
+              }}
+              onBlur={() => {
+                setIsFocused(false);
+                onFocusChange?.(false);
+              }}
+              onKeyDown={handleKeyDown}
+              disabled={disabled}
+              rows={1}
+              placeholder={placeholder}
+              className="max-h-[140px] flex-1 resize-none border-0 bg-transparent py-1 text-[13.5px] leading-snug text-zinc-100 placeholder:text-zinc-500 focus:outline-none disabled:opacity-50"
+            />
+
+            <div className="flex shrink-0 items-center gap-1.5">
+              <AIModelSelector
+                models={models}
+                value={selectedModel}
+                onChange={onModelChange}
+                compact
+                onRefresh={onRefreshModels}
+                isRefreshing={isRefreshingModels}
+              />
+
+              <AIContextMeter
+                segments={contextSegments}
+                limit={contextLimit}
+              />
+
+              {isStreaming && onStop ? (
+                <button
+                  type="button"
+                  onClick={onStop}
+                  title="Stop generation"
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-destructive/40 bg-destructive/20 text-destructive transition-colors hover:bg-destructive/30 cursor-pointer"
+                >
+                  <Square className="h-3 w-3 fill-current" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={triggerSubmitOnce}
+                  disabled={!canSend}
+                  title="Send (Enter)"
+                  className={cn(
+                    "inline-flex h-8 w-8 items-center justify-center rounded-full transition-colors duration-150 cursor-pointer disabled:cursor-default",
+                    canSend
+                      ? "bg-white text-black hover:bg-zinc-200"
+                      : "bg-white/[0.08] text-zinc-500"
+                  )}
+                >
+                  <ArrowUp className="h-4 w-4" />
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      ) : (
       <div
         className={cn(
           "group/composer flex flex-col border transition-colors duration-150 shadow-sm",
-          obsidianSurface
-            ? "rounded-2xl bg-[#0A0C10] border-white/[0.1] focus-within:border-blue-500/40"
-            : cn(
-                "rounded-xl bg-card dark:border-white/[0.08] dark:border-t-white/[0.12]",
-                accent === "developer"
-                  ? "focus-within:border-emerald-500/50"
-                  : "focus-within:border-sky-500/45"
-              )
+          cn(
+            "rounded-xl bg-card dark:border-white/[0.08] dark:border-t-white/[0.12]",
+            accent === "developer"
+              ? "focus-within:border-emerald-500/50"
+              : "focus-within:border-sky-500/45"
+          )
         )}
       >
         {attachments.length > 0 && (
@@ -348,6 +649,7 @@ export function AIInputSelector({
           </div>
         </div>
       </div>
+      )}
     </div>
   );
 }

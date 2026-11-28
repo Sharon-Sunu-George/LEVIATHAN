@@ -11,7 +11,7 @@ use crate::backend::BackendManager;
 use crate::opencode::{OpenCodeHealthStatus, OpenCodeManager};
 use crate::opencode_client::OpenCodeClient;
 use crate::opencode_types::{
-    DeveloperStreamEvent, ModelConfig, OpenCodeMessage, OpenCodeSession,
+    DeveloperStreamEvent, DiscoveredOpenCodeModel, ModelConfig, OpenCodeMessage, OpenCodeSession,
 };
 use crate::token::read_session_token;
 
@@ -539,9 +539,14 @@ pub async fn check_opencode_health(
 /// Start OpenCode server if not already running, and await readiness
 #[tauri::command]
 pub async fn ensure_opencode_started(
+    directory: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<OpenCodeHealthStatus, String> {
-    if let Err(e) = state.opencode.ensure_started().await {
+    if let Err(e) = state
+        .opencode
+        .ensure_started_in(directory.as_deref())
+        .await
+    {
         return Ok(OpenCodeHealthStatus {
             healthy: false,
             hostname: state.opencode.hostname.clone(),
@@ -707,5 +712,53 @@ pub async fn respond_developer_permission(
     client
         .respond_permission(&session_id, &permission_id, &response, directory.as_deref())
         .await
+}
+
+/// Discover all OpenCode models from CLI (`opencode models`), server (/config/providers), local ~/.config/opencode config, and Ollama /api/tags
+#[tauri::command]
+pub async fn list_opencode_models(
+    state: State<'_, AppState>,
+) -> Result<Vec<DiscoveredOpenCodeModel>, String> {
+    let mut models = crate::opencode_client::read_local_opencode_config_models();
+
+    // Merge models from `cmd /c opencode models` (includes OpenCode Cloud models like opencode/*, google/*, etc.)
+    for m in crate::opencode_client::list_opencode_cli_models() {
+        if !models.iter().any(|existing| existing.id == m.id) {
+            models.push(m);
+        }
+    }
+
+    // Merge models from running OpenCode server (/config/providers or /provider)
+    if let Ok(client) = get_opencode_client(&state).await {
+        if let Ok(server_models) = client.list_models().await {
+            for m in server_models {
+                if !models.iter().any(|existing| existing.id == m.id) {
+                    models.push(m);
+                }
+            }
+        }
+    }
+
+    // Merge local Ollama /api/tags models
+    for m in crate::opencode_client::list_ollama_tags_models().await {
+        if !models.iter().any(|existing| existing.id == m.id) {
+            models.push(m);
+        }
+    }
+
+    Ok(models)
+}
+
+/// Return installed local Ollama model IDs from /api/tags (empty if Ollama is unreachable)
+#[tauri::command]
+pub async fn list_ollama_installed_models() -> Result<Vec<String>, String> {
+    let models = crate::opencode_client::list_ollama_tags_models().await;
+    Ok(models.into_iter().map(|m| m.model_id).collect())
+}
+
+/// Return recent OpenCode server log lines from memory or %TEMP%/opencode-server.log
+#[tauri::command]
+pub fn get_opencode_recent_logs(state: State<'_, AppState>) -> Vec<String> {
+    state.opencode.get_recent_logs()
 }
 

@@ -12,9 +12,19 @@ impl Default for ModelConfig {
     fn default() -> Self {
         Self {
             provider_id: "ollama".to_string(),
-            model_id: "qwen3.5:4b".to_string(),
+            model_id: "gemma4:e2b".to_string(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredOpenCodeModel {
+    pub id: String,
+    pub provider_id: String,
+    pub provider_name: String,
+    pub model_id: String,
+    pub name: String,
+    pub is_local: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +83,13 @@ pub enum MessagePart {
     Text {
         #[serde(default)]
         id: String,
+        text: String,
+    },
+    #[serde(rename = "reasoning")]
+    Reasoning {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
         text: String,
     },
     #[serde(rename = "tool")]

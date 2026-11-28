@@ -49,27 +49,41 @@ import {
   getConversationMessages,
   renameConversation,
   deleteConversation,
+  listOllamaInstalledModels,
 } from "@/lib/chatApi";
 
 export const PERSONAL_MODELS: KokonutModelOption[] = [
   {
-    id: "qwen3.5:4b",
-    name: "Qwen 3.5 (4B)",
-    description: "Local Ollama • 4GB VRAM hybrid",
+    id: "hermes3:3b",
+    name: "Hermes 3 (3B)",
+    description: "Local Ollama • Default",
+    group: "Local · Ollama",
     efforts: [
-      { id: "low", label: "Fast", hint: "Concise direct answers." },
+      { id: "low", label: "Fast", hint: "Low-latency local inference." },
       { id: "medium", label: "Balanced", hint: "Default reasoning depth." },
-      { id: "high", label: "Deep", hint: "Extended chain-of-thought." },
     ],
     defaultEffort: "medium",
   },
   {
     id: "gemma4:e2b",
     name: "Gemma 4 (e2b)",
-    description: "Local Ollama • Lightweight",
+    description: "Local Ollama",
+    group: "Local · Ollama",
     efforts: [
       { id: "low", label: "Fast", hint: "Low-latency local inference." },
       { id: "medium", label: "Balanced", hint: "Default reasoning depth." },
+    ],
+    defaultEffort: "medium",
+  },
+  {
+    id: "qwen3.5:4b",
+    name: "Qwen 3.5 (4B)",
+    description: "Local Ollama • 4GB VRAM hybrid",
+    group: "Local · Ollama",
+    efforts: [
+      { id: "low", label: "Fast", hint: "Concise direct answers." },
+      { id: "medium", label: "Balanced", hint: "Default reasoning depth." },
+      { id: "high", label: "Deep", hint: "Extended chain-of-thought." },
     ],
     defaultEffort: "medium",
   },
@@ -197,9 +211,49 @@ export function ChatContainer({
   const [focusSignal, setFocusSignal] = useState(0);
 
   const [internalModel, setInternalModel] = useState<ModelSelection>({
-    model: "qwen3.5:4b",
+    model: "hermes3:3b",
     effort: "medium",
   });
+
+  const [availableModels, setAvailableModels] =
+    useState<KokonutModelOption[]>(PERSONAL_MODELS);
+  const [isRefreshingModels, setIsRefreshingModels] = useState(false);
+
+  const syncOllamaModels = useCallback(async () => {
+    setIsRefreshingModels(true);
+    try {
+      const installed = await listOllamaInstalledModels();
+      if (!installed || installed.length === 0) return;
+      const merged: KokonutModelOption[] = [...PERSONAL_MODELS];
+      for (const modelId of installed) {
+        if (!merged.some((m) => m.id === modelId)) {
+          merged.push({
+            id: modelId,
+            name: modelId,
+            description: modelId.includes("cloud")
+              ? "Ollama · Cloud"
+              : "Local Ollama",
+            group: "Local · Ollama",
+            efforts: [
+              { id: "low", label: "Fast", hint: "Concise direct answers." },
+              { id: "medium", label: "Balanced", hint: "Default reasoning depth." },
+              { id: "high", label: "Deep", hint: "Extended chain-of-thought." },
+            ],
+            defaultEffort: "medium",
+          });
+        }
+      }
+      setAvailableModels(merged);
+    } catch {
+      // Keep default PERSONAL_MODELS if Ollama is unreachable
+    } finally {
+      setIsRefreshingModels(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    syncOllamaModels();
+  }, [syncOllamaModels]);
 
   const selectedModelId = controlledModel ?? internalModel.model;
   const modelSelection: ModelSelection = {
@@ -207,7 +261,7 @@ export function ChatContainer({
     effort: internalModel.effort,
   };
   const selectedModelLabel =
-    PERSONAL_MODELS.find((m) => m.id === selectedModelId)?.name ??
+    availableModels.find((m) => m.id === selectedModelId)?.name ??
     selectedModelId;
 
   const [isStreaming, setIsStreaming] = useState(false);
@@ -675,8 +729,8 @@ export function ChatContainer({
   const renderGroup = (title: string, items: ConversationSummary[]) => {
     if (items.length === 0) return null;
     return (
-      <div className="mb-3">
-        <div className="px-2.5 py-1 text-[10px] font-medium uppercase tracking-wider text-zinc-500">
+      <div className="mb-4">
+        <div className="mb-1.5 px-2.5 text-[11px] font-semibold uppercase tracking-[0.1em] text-zinc-500">
           {title}
         </div>
         <div className="space-y-0.5">
@@ -687,10 +741,10 @@ export function ChatContainer({
                 key={conv.id}
                 onClick={() => selectConversation(conv.id)}
                 className={cn(
-                  "group relative flex items-center justify-between rounded-md border-l-2 px-2.5 py-1.5 text-xs transition-colors duration-100 cursor-pointer",
+                  "group relative flex items-center justify-between rounded-lg px-2.5 py-2 text-[13.5px] leading-snug transition-colors duration-100 cursor-pointer",
                   isSelected
-                    ? "border-l-sky-400 bg-[#0B0D12] text-zinc-100 font-medium"
-                    : "border-l-transparent text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
+                    ? "bg-white/[0.08] font-medium text-white"
+                    : "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-100"
                 )}
               >
                 {editingConvId === conv.id ? (
@@ -704,12 +758,12 @@ export function ChatContainer({
                       if (e.key === "Escape") setEditingConvId(null);
                     }}
                     onClick={(e) => e.stopPropagation()}
-                    className="w-full rounded border border-white/[0.15] bg-black px-1.5 py-0.5 text-xs text-zinc-100 outline-none"
+                    className="w-full rounded border border-white/[0.15] bg-black px-2 py-0.5 text-[13.5px] text-zinc-100 outline-none"
                   />
                 ) : (
                   <>
-                    <div className="flex min-w-0 flex-1 items-center gap-2">
-                      <MessageSquare className="h-3 w-3 shrink-0 opacity-60" />
+                    <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                      <MessageSquare className="h-3.5 w-3.5 shrink-0 opacity-60" />
                       <span className="truncate">{conv.title}</span>
                     </div>
 
@@ -721,18 +775,18 @@ export function ChatContainer({
                         <button
                           type="button"
                           onClick={(e) => confirmDelete(conv.id, e)}
-                          className="rounded p-0.5 text-red-400 hover:bg-red-500/15 cursor-pointer"
+                          className="rounded p-1 text-red-400 hover:bg-red-500/15 cursor-pointer"
                           title="Confirm delete"
                         >
-                          <Check className="h-3 w-3" />
+                          <Check className="h-3.5 w-3.5" />
                         </button>
                         <button
                           type="button"
                           onClick={() => setDeletingConvId(null)}
-                          className="rounded p-0.5 text-zinc-400 hover:bg-white/[0.08] cursor-pointer"
+                          className="rounded p-1 text-zinc-400 hover:bg-white/[0.08] cursor-pointer"
                           title="Cancel"
                         >
-                          <X className="h-3 w-3" />
+                          <X className="h-3.5 w-3.5" />
                         </button>
                       </div>
                     ) : (
@@ -743,7 +797,7 @@ export function ChatContainer({
                           className="rounded p-1 text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-100 cursor-pointer"
                           title="Rename"
                         >
-                          <Pencil className="h-2.5 w-2.5" />
+                          <Pencil className="h-3 w-3" />
                         </button>
                         <button
                           type="button"
@@ -754,7 +808,7 @@ export function ChatContainer({
                           className="rounded p-1 text-zinc-400 hover:bg-white/[0.08] hover:text-red-400 cursor-pointer"
                           title="Delete"
                         >
-                          <Trash2 className="h-2.5 w-2.5" />
+                          <Trash2 className="h-3 w-3" />
                         </button>
                       </div>
                     )}
@@ -806,25 +860,27 @@ export function ChatContainer({
 
   return (
     <div className="flex h-full w-full overflow-hidden bg-[#000000] text-zinc-100">
-      {/* Collapsible Left Navigator Sidebar (240px, #050507) */}
+      {/* Collapsible Left Navigator Sidebar (268px, pure neutral #0A0A0B) */}
       {sidebarOpen && (
-        <aside className="flex w-[240px] shrink-0 flex-col border-r border-white/[0.07] bg-[#050507]">
-          <div className="space-y-2 border-b border-white/[0.07] p-3">
+        <aside className="flex w-[268px] shrink-0 flex-col border-r border-white/[0.07] bg-[#0A0A0B]">
+          <div className="space-y-3 border-b border-white/[0.07] p-3.5">
             <button
               type="button"
               onClick={handleNewChat}
               disabled={isStreaming}
-              className="flex h-8 w-full items-center justify-between rounded-lg border border-white/[0.07] bg-[#0B0D12] px-2.5 text-xs font-medium text-zinc-100 transition-colors duration-150 hover:bg-white/[0.08] disabled:opacity-45 cursor-pointer"
+              className="flex h-9 w-full items-center justify-between rounded-lg border border-white/[0.08] bg-white/[0.04] px-3.5 text-[13.5px] font-medium text-zinc-100 transition-colors duration-150 hover:bg-white/[0.08] disabled:opacity-45 cursor-pointer"
             >
-              <span className="flex items-center gap-2">
-                <Plus className="h-3.5 w-3.5 text-sky-400" />
+              <span className="flex items-center gap-2.5">
+                <Plus className="h-4 w-4 text-zinc-400" />
                 <span>New Session</span>
               </span>
-              <kbd className="font-mono text-[10px] text-zinc-500">Ctrl N</kbd>
+              <kbd className="font-mono text-[11.5px] text-zinc-500">
+                Ctrl N
+              </kbd>
             </button>
 
-            <div className="space-y-1.5">
-              <div className="relative flex items-center rounded-lg border border-white/[0.05] bg-white/[0.03] p-0.5">
+            <div className="space-y-2">
+              <div className="relative flex items-center rounded-lg border border-white/[0.07] bg-black/40 p-1">
                 {PERSONAS.map((p) => {
                   const active = persona === p.id;
                   return (
@@ -833,10 +889,10 @@ export function ChatContainer({
                       type="button"
                       onClick={() => setPersona(p.id)}
                       className={cn(
-                        "relative z-10 flex-1 rounded-md px-1.5 py-1 text-[10px] font-medium transition-colors duration-150 cursor-pointer",
+                        "relative z-10 flex-1 rounded-md px-2 py-1 text-[13px] font-medium transition-colors duration-150 cursor-pointer",
                         active
-                          ? "text-zinc-100"
-                          : "text-zinc-500 hover:text-zinc-300"
+                          ? "text-white"
+                          : "text-zinc-400 hover:text-zinc-200"
                       )}
                     >
                       {active && (
@@ -846,7 +902,7 @@ export function ChatContainer({
                             duration: 0.14,
                             ease: [0.23, 1, 0.32, 1],
                           }}
-                          className="absolute inset-0 -z-10 rounded-md border border-white/[0.08] bg-[#0B0D12] shadow-xs"
+                          className="absolute inset-0 -z-10 rounded-md bg-white/[0.10]"
                         />
                       )}
                       {p.label}
@@ -854,19 +910,19 @@ export function ChatContainer({
                   );
                 })}
               </div>
-              <p className="px-1 text-[11px] text-zinc-500">
+              <p className="px-1 text-[12px] text-zinc-400">
                 {activePersonaCaption}
               </p>
             </div>
           </div>
 
-          <div className="flex-1 overflow-y-auto p-2">
+          <div className="flex-1 overflow-y-auto px-3 py-3">
             {loadingConversations ? (
-              <div className="px-2 py-4 text-xs text-zinc-500">
+              <div className="px-2.5 py-6 text-[13px] text-zinc-500">
                 Loading history...
               </div>
             ) : conversations.length === 0 ? (
-              <div className="px-2 py-6 text-center text-xs text-zinc-500">
+              <div className="px-3 py-10 text-center text-[13px] text-zinc-500">
                 No personal chats yet.
               </div>
             ) : (
@@ -954,14 +1010,16 @@ export function ChatContainer({
                 </div>
               ) : (
                 <div className="group/live w-full max-w-[640px]">
-                  <div className="max-h-[28vh] overflow-y-auto px-2 text-center">
+                  <div className="max-h-[28vh] overflow-y-auto px-2 text-left">
                     {isWaitingFirstToken ? (
-                      <div className="inline-flex items-center gap-2 text-xs text-zinc-400">
-                        <span className="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" />
-                        <span>Thinking...</span>
+                      <div className="flex justify-center">
+                        <div className="inline-flex items-center gap-2 text-xs text-zinc-400">
+                          <span className="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" />
+                          <span>Thinking...</span>
+                        </div>
                       </div>
                     ) : latestAssistantMsg?.content ? (
-                      <div className="mx-auto max-w-[640px] text-center">
+                      <div className="mx-auto max-w-[640px] text-left">
                         <MarkdownRenderer
                           content={latestAssistantMsg.content}
                           className="text-[15px] leading-[1.65] text-[#F4F4F5]"
@@ -1039,14 +1097,16 @@ export function ChatContainer({
             placeholder={
               health?.healthy === false
                 ? "Python Brain offline..."
-                : "Message LEVIATHAN... (Type / for commands)"
+                : "Message LEVIATHAN..."
             }
             accent="personal"
             obsidianSurface
             showMicPlaceholder
             focusSignal={focusSignal}
             onFocusChange={setIsComposerFocused}
-            models={PERSONAL_MODELS}
+            models={availableModels}
+            onRefreshModels={syncOllamaModels}
+            isRefreshingModels={isRefreshingModels}
             selectedModel={modelSelection}
             onModelChange={(sel) => {
               setInternalModel(sel);

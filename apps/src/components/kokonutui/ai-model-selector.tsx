@@ -10,9 +10,10 @@
  * @github: https://github.com/kokonut-labs/kokonutui
  */
 
-import { ChevronDown } from "lucide-react";
+import { ChevronDown, RefreshCw } from "lucide-react";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import { type ReactNode, useEffect, useId, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { cn } from "@/lib/utils";
 
 export interface EffortLevel {
@@ -26,6 +27,10 @@ export interface ModelOption {
   id: string;
   name: string;
   description?: string;
+  group?: string;
+  /** Exact backend provider & model identifiers for API dispatch */
+  providerID?: string;
+  modelID?: string;
   /** A mark shown before the name. Claude models get the Claude mark. */
   icon?: ReactNode;
   /** Effort levels the model supports, lowest first. */
@@ -46,6 +51,9 @@ interface AIModelSelectorProps {
   defaultValue?: ModelSelection;
   onChange?: (value: ModelSelection) => void;
   defaultOpen?: boolean;
+  compact?: boolean;
+  onRefresh?: () => void;
+  isRefreshing?: boolean;
   className?: string;
 }
 
@@ -294,6 +302,9 @@ export default function AIModelSelector({
   defaultValue,
   onChange,
   defaultOpen = false,
+  compact = false,
+  onRefresh,
+  isRefreshing = false,
   className,
 }: AIModelSelectorProps) {
   const first = models[0];
@@ -309,8 +320,13 @@ export default function AIModelSelector({
   const effort = model.efforts[level];
 
   const [open, setOpen] = useState(defaultOpen);
+  const [menuPos, setMenuPos] = useState<{ bottom: number; left: number }>({
+    bottom: 80,
+    left: 16,
+  });
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
   const optionRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const panelId = useId();
   const effortLabelId = useId();
@@ -333,8 +349,23 @@ export default function AIModelSelector({
     if (!open) {
       return;
     }
+    const updatePosition = () => {
+      if (!triggerRef.current) return;
+      const rect = triggerRef.current.getBoundingClientRect();
+      const maxLeft = Math.max(16, window.innerWidth - 336);
+      setMenuPos({
+        bottom: window.innerHeight - rect.top + 10,
+        left: Math.min(rect.left, maxLeft),
+      });
+    };
+    updatePosition();
+
     const onPointer = (event: PointerEvent) => {
-      if (!rootRef.current?.contains(event.target as Node)) {
+      const target = event.target as Node;
+      if (
+        !rootRef.current?.contains(target) &&
+        !panelRef.current?.contains(target)
+      ) {
         setOpen(false);
       }
     };
@@ -342,15 +373,20 @@ export default function AIModelSelector({
       if (event.key === "Escape") {
         // Only pull focus back when it was in the panel; Escape pressed
         // elsewhere on the page just closes it.
-        if (rootRef.current?.contains(document.activeElement)) {
+        if (
+          rootRef.current?.contains(document.activeElement) ||
+          panelRef.current?.contains(document.activeElement)
+        ) {
           triggerRef.current?.focus();
         }
         setOpen(false);
       }
     };
+    window.addEventListener("resize", updatePosition);
     document.addEventListener("pointerdown", onPointer);
     document.addEventListener("keydown", onKey);
     return () => {
+      window.removeEventListener("resize", updatePosition);
       document.removeEventListener("pointerdown", onPointer);
       document.removeEventListener("keydown", onKey);
     };
@@ -370,15 +406,26 @@ export default function AIModelSelector({
 
   return (
     <MotionConfig reducedMotion="user">
-      <div className={cn("w-full max-w-sm", className)} ref={rootRef}>
-        <div className="relative flex h-11 items-center rounded-full bg-black/5 px-1.5 dark:bg-white/5">
+      <div
+        className={cn(compact ? "w-auto shrink-0" : "w-full max-w-sm", className)}
+        ref={rootRef}
+      >
+        <div
+          className={cn(
+            "relative flex items-center",
+            compact ? "" : "h-11 rounded-full bg-black/5 px-1.5 dark:bg-white/5"
+          )}
+        >
           <button
             aria-controls={panelId}
             aria-expanded={open}
             aria-label={`Model: ${model.name}, ${effort?.label} effort. Change`}
             className={cn(
-              "flex h-8 items-center gap-2 rounded-full px-2.5 text-xs text-zinc-700 outline-hidden transition-colors duration-150 hover:bg-black/5 focus-visible:ring-2 focus-visible:ring-zinc-400/50 dark:text-zinc-200 dark:hover:bg-white/10",
-              open && "bg-black/5 dark:bg-white/10"
+              compact
+                ? "flex h-7 items-center gap-1.5 rounded-lg bg-transparent px-2 py-1 text-[11.5px] text-zinc-400 outline-hidden transition-colors duration-150 hover:bg-white/[0.06] hover:text-zinc-200 whitespace-nowrap cursor-pointer"
+                : "flex h-8 items-center gap-2 rounded-full px-2.5 text-xs text-zinc-700 outline-hidden transition-colors duration-150 hover:bg-black/5 focus-visible:ring-2 focus-visible:ring-zinc-400/50 dark:text-zinc-200 dark:hover:bg-white/10",
+              !compact && open && "bg-black/5 dark:bg-white/10",
+              compact && open && "bg-white/[0.06] text-zinc-200"
             )}
             onClick={() => setOpen((current) => !current)}
             ref={triggerRef}
@@ -387,11 +434,15 @@ export default function AIModelSelector({
             <span className="flex size-3.5 shrink-0 items-center justify-center [&_svg]:size-3.5">
               <ModelMark model={model} />
             </span>
-            <span className="font-medium">{model.name}</span>
-            <span className="flex items-center gap-1.5 text-zinc-500 dark:text-zinc-400">
-              <EffortGlyph count={model.efforts.length} level={level} />
-              {effort?.label}
+            <span className={cn(compact ? "font-normal" : "font-medium")}>
+              {model.name}
             </span>
+            {!compact && (
+              <span className="flex items-center gap-1.5 text-zinc-500 dark:text-zinc-400">
+                <EffortGlyph count={model.efforts.length} level={level} />
+                {effort?.label}
+              </span>
+            )}
             <ChevronDown
               aria-hidden="true"
               className={cn(
@@ -400,32 +451,71 @@ export default function AIModelSelector({
               )}
             />
           </button>
-          {/* After the trigger in the DOM, so Tab moves from it into the
-            panel, which still opens above. */}
-          <AnimatePresence>
-            {open && (
-              <motion.div
-                animate={{ opacity: 1, scale: 1, y: 0 }}
-                className="absolute bottom-full left-0 z-10 mb-2 w-80 max-w-[calc(100vw-2rem)] origin-bottom-left rounded-2xl bg-white p-1 shadow-[0_8px_24px_-8px_rgb(0_0_0/0.18)] ring-1 ring-black/10 dark:bg-zinc-900 dark:ring-white/10"
-                exit={{
-                  opacity: 0,
-                  scale: 0.97,
-                  y: 4,
-                  transition: { duration: 0.12, ease: EASE_OUT },
-                }}
-                id={panelId}
-                initial={{ opacity: 0, scale: 0.97, y: 4 }}
-                transition={{ duration: 0.16, ease: EASE_OUT }}
-              >
-                <div aria-label="Model" role="radiogroup">
+          {/* Rendered via Portal with z-[100] so it never clips inside composer */}
+          {typeof document !== "undefined" &&
+            createPortal(
+              <AnimatePresence>
+                {open && (
+                  <motion.div
+                    ref={panelRef}
+                    animate={{ opacity: 1, scale: 1, y: 0 }}
+                    style={{ bottom: menuPos.bottom, left: menuPos.left }}
+                    className="fixed z-[100] w-80 max-w-[calc(100vw-2rem)] origin-bottom-left rounded-2xl bg-white p-1 shadow-[0_8px_24px_-8px_rgb(0_0_0/0.18)] ring-1 ring-black/10 dark:bg-zinc-900 dark:ring-white/10"
+                    exit={{
+                      opacity: 0,
+                      scale: 0.97,
+                      y: 4,
+                      transition: { duration: 0.12, ease: EASE_OUT },
+                    }}
+                    id={panelId}
+                    initial={{ opacity: 0, scale: 0.97, y: 4 }}
+                    transition={{ duration: 0.16, ease: EASE_OUT }}
+                  >
+                <div
+                  aria-label="Model"
+                  role="radiogroup"
+                  className="max-h-[260px] overflow-y-auto"
+                >
+                  {onRefresh && (
+                    <div className="flex items-center justify-between px-2.5 py-1 text-[10px] font-medium uppercase tracking-wider text-zinc-500">
+                      <span>Available Models</span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onRefresh();
+                        }}
+                        disabled={isRefreshing}
+                        title="Sync OpenCode models"
+                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200 cursor-pointer"
+                      >
+                        <RefreshCw
+                          className={cn(
+                            "size-2.5",
+                            isRefreshing && "animate-spin"
+                          )}
+                        />
+                        <span>Sync</span>
+                      </button>
+                    </div>
+                  )}
                   {models.map((option, index) => {
                     const selected = option.id === model.id;
+                    const prevGroup =
+                      index > 0 ? models[index - 1].group : undefined;
+                    const showGroupHeader = Boolean(
+                      option.group && option.group !== prevGroup
+                    );
                     return (
-                      // biome-ignore lint/a11y/useSemanticElements: a two-line option with a check doesn't fit a native radio input
+                      <div key={option.id}>
+                        {showGroupHeader && (
+                          <div className="mt-1 px-2.5 py-1 text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+                            {option.group}
+                          </div>
+                        )}
                       <button
                         aria-checked={selected}
                         className="flex w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left outline-hidden transition-colors duration-150 hover:bg-zinc-100 focus-visible:bg-zinc-100 dark:focus-visible:bg-white/5 dark:hover:bg-white/5"
-                        key={option.id}
                         onClick={() => pickModel(option)}
                         onKeyDown={(event) => onOptionKey(event, index)}
                         ref={(node) => {
@@ -470,6 +560,7 @@ export default function AIModelSelector({
                           )}
                         </span>
                       </button>
+                      </div>
                     );
                   })}
                 </div>
@@ -517,7 +608,9 @@ export default function AIModelSelector({
                 </div>
               </motion.div>
             )}
-          </AnimatePresence>
+          </AnimatePresence>,
+              document.body
+            )}
         </div>
       </div>
     </MotionConfig>

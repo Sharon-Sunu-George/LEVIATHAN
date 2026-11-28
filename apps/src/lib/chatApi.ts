@@ -131,6 +131,15 @@ export interface OpenCodeModelConfig {
   modelID: string;
 }
 
+export interface DiscoveredOpenCodeModel {
+  id: string;
+  provider_id: string;
+  provider_name: string;
+  model_id: string;
+  name: string;
+  is_local: boolean;
+}
+
 export interface OpenCodeSession {
   id: string;
   title: string;
@@ -205,6 +214,18 @@ export async function stopOpenCode(): Promise<boolean> {
 
 export async function selectProjectDirectory(): Promise<string | null> {
   return await invoke<string | null>("select_project_directory");
+}
+
+export async function listOpenCodeModels(): Promise<DiscoveredOpenCodeModel[]> {
+  return await invoke<DiscoveredOpenCodeModel[]>("list_opencode_models");
+}
+
+export async function listOllamaInstalledModels(): Promise<string[]> {
+  return await invoke<string[]>("list_ollama_installed_models");
+}
+
+export async function getOpenCodeRecentLogs(): Promise<string[]> {
+  return await invoke<string[]>("get_opencode_recent_logs");
 }
 
 export async function listDeveloperSessions(directory?: string): Promise<OpenCodeSession[]> {

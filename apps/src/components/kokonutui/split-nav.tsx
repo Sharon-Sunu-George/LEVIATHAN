@@ -26,7 +26,7 @@ export function SplitNav({
       role="tablist"
       aria-label="Workbench Mode"
       className={cn(
-        "relative inline-flex h-[26px] items-center rounded-md border border-border bg-background/60 p-0.5 text-xs",
+        "relative inline-flex items-center rounded-full border border-white/[0.09] bg-white/[0.04] p-0.5 text-xs",
         className
       )}
     >
@@ -36,20 +36,20 @@ export function SplitNav({
         aria-selected={value === "personal"}
         onClick={() => onChange("personal")}
         className={cn(
-          "relative z-10 inline-flex h-5 items-center gap-1.5 rounded-[4px] px-2.5 text-[11px] font-medium transition-colors duration-150 cursor-pointer",
+          "relative z-10 inline-flex h-7 items-center gap-1.5 rounded-full px-4 text-[13px] font-medium transition-colors duration-150 cursor-pointer",
           value === "personal"
-            ? "text-sky-600 dark:text-sky-400"
-            : "text-muted-foreground hover:text-foreground"
+            ? "text-white"
+            : "text-zinc-400 hover:text-zinc-100"
         )}
       >
         {value === "personal" && (
           <motion.span
             layoutId="leviathan-split-nav-pill"
             transition={TRANSITION}
-            className="absolute inset-0 -z-10 rounded-[4px] border border-sky-500/30 bg-sky-500/12 shadow-xs"
+            className="absolute inset-0 -z-10 rounded-full border border-white/20 bg-white/[0.11] shadow-[0_0_16px_rgba(56,189,248,0.22)]"
           />
         )}
-        <User className="h-3 w-3" />
+        <User className="h-3.5 w-3.5" />
         <span>Personal</span>
         {personalBusy && (
           <span
@@ -65,20 +65,20 @@ export function SplitNav({
         aria-selected={value === "developer"}
         onClick={() => onChange("developer")}
         className={cn(
-          "relative z-10 inline-flex h-5 items-center gap-1.5 rounded-[4px] px-2.5 text-[11px] font-medium transition-colors duration-150 cursor-pointer",
+          "relative z-10 inline-flex h-7 items-center gap-1.5 rounded-full px-4 text-[13px] font-medium transition-colors duration-150 cursor-pointer",
           value === "developer"
-            ? "text-emerald-600 dark:text-emerald-400"
-            : "text-muted-foreground hover:text-foreground"
+            ? "text-white"
+            : "text-zinc-400 hover:text-zinc-100"
         )}
       >
         {value === "developer" && (
           <motion.span
             layoutId="leviathan-split-nav-pill"
             transition={TRANSITION}
-            className="absolute inset-0 -z-10 rounded-[4px] border border-emerald-500/30 bg-emerald-500/12 shadow-xs"
+            className="absolute inset-0 -z-10 rounded-full border border-white/20 bg-white/[0.11] shadow-[0_0_16px_rgba(16,185,129,0.20)]"
           />
         )}
-        <Terminal className="h-3 w-3" />
+        <Terminal className="h-3.5 w-3.5" />
         <span>Developer</span>
         {developerBusy && (
           <span

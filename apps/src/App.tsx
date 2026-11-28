@@ -18,6 +18,7 @@ import { type IslandTask } from "@/components/kokonutui/status-island";
 import {
   checkBrainHealth,
   checkOpenCodeHealth,
+  ensureOpenCodeStarted,
   type HealthStatus,
   type OpenCodeHealthStatus,
 } from "@/lib/chatApi";
@@ -27,7 +28,7 @@ const THEME_STORAGE_KEY = "leviathan_theme";
 export function App() {
   const [activeTab, setActiveTab] = useState<AssistantMode>("personal");
   const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
   const [commandOpen, setCommandOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
@@ -119,6 +120,36 @@ export function App() {
     ]);
     if (b.status === "fulfilled") setBrainHealth(b.value);
     if (oc.status === "fulfilled") setOpenCodeHealth(oc.value);
+  }, []);
+
+  // Auto-boot OpenCode in the background on app mount + 5s health poll
+  useEffect(() => {
+    let mounted = true;
+    async function bootOpenCode() {
+      try {
+        const status = await checkOpenCodeHealth();
+        if (mounted) setOpenCodeHealth(status);
+        if (!status.healthy) {
+          const started = await ensureOpenCodeStarted();
+          if (mounted) setOpenCodeHealth(started);
+        }
+      } catch {
+        // Handled by 5s health poll
+      }
+    }
+    bootOpenCode();
+    const timer = setInterval(async () => {
+      try {
+        const status = await checkOpenCodeHealth();
+        if (mounted) setOpenCodeHealth(status);
+      } catch {
+        // ignore transient poll error
+      }
+    }, 5000);
+    return () => {
+      mounted = false;
+      clearInterval(timer);
+    };
   }, []);
 
   const islandTasks: IslandTask[] = useMemo(() => {

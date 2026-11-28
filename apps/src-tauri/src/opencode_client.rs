@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::opencode_types::{
-    DeveloperStreamEvent, MessagePart, ModelConfig, OpenCodeMessage, OpenCodeSession,
-    PermissionRequest, RawOpenCodeEvent,
+    DeveloperStreamEvent, DiscoveredOpenCodeModel, MessagePart, ModelConfig, OpenCodeMessage,
+    OpenCodeSession, PermissionRequest, RawOpenCodeEvent,
 };
 
 #[derive(Clone)]
@@ -54,6 +54,48 @@ impl OpenCodeClient {
         resp.json::<Vec<OpenCodeSession>>()
             .await
             .map_err(|e| format!("Failed to parse sessions list: {}", e))
+    }
+
+    /// Fetch configured providers and models from OpenCode's /config/providers or /provider endpoint
+    pub async fn list_models(&self) -> Result<Vec<DiscoveredOpenCodeModel>, String> {
+        let mut results: Vec<DiscoveredOpenCodeModel> = Vec::new();
+        for path in ["/config/providers", "/provider"] {
+            let url = format!("{}{}", self.base_url, path);
+            let Ok(resp) = self
+                .client
+                .get(&url)
+                .basic_auth("opencode", Some(&self.auth_password))
+                .send()
+                .await
+            else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(val) = resp.json::<serde_json::Value>().await else {
+                continue;
+            };
+
+            let providers_val = val
+                .get("providers")
+                .or_else(|| val.get("all"))
+                .unwrap_or(&val);
+
+            if let Some(arr) = providers_val.as_array() {
+                for p in arr {
+                    extract_provider_models(p, None, &mut results);
+                }
+            } else if let Some(obj) = providers_val.as_object() {
+                for (pid, p) in obj {
+                    extract_provider_models(p, Some(pid.as_str()), &mut results);
+                }
+            }
+            if !results.is_empty() {
+                break;
+            }
+        }
+        Ok(results)
     }
 
     /// Create a new OpenCode session associated with a project directory
@@ -178,6 +220,13 @@ impl OpenCodeClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let err_body = resp.text().await.unwrap_or_default();
+            if err_body.trim().is_empty() {
+                let log_tail = std::fs::read_to_string(std::env::temp_dir().join("opencode-server.log"))
+                    .ok()
+                    .and_then(|s| s.lines().last().map(|l| l.to_string()))
+                    .unwrap_or_default();
+                return Err(format!("OpenCode prompt error (HTTP {}): {}", status, log_tail));
+            }
             return Err(format!("OpenCode prompt error (HTTP {}): {}", status, err_body));
         }
 
@@ -301,6 +350,9 @@ impl OpenCodeClient {
         let start_time = std::time::Instant::now();
         let mut first_token_time: Option<std::time::Instant> = None;
         let mut total_tokens = 0usize;
+        let mut user_message_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut reasoning_part_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut plugin_load_started: Option<std::time::Instant> = None;
 
         eprintln!(
             "[DIAGNOSTIC] Assistant: Developer, Session: {}, Status: Started, StartTime: {:?}",
@@ -340,12 +392,32 @@ impl OpenCodeClient {
                             let json_str = line[6..].trim();
                             if let Ok(event) = serde_json::from_str::<RawOpenCodeEvent>(json_str) {
                                 match event.event_type.as_str() {
+                                    "plugin.added" => {
+                                        let started = plugin_load_started.get_or_insert_with(std::time::Instant::now);
+                                        let status_msg = if started.elapsed() > std::time::Duration::from_secs(5) {
+                                            "Loading OpenCode plugins (waiting on MCP/plugin init)..."
+                                        } else {
+                                            "Loading OpenCode plugins..."
+                                        };
+                                        let _ = channel.send(DeveloperStreamEvent::Status {
+                                            session_id: target_session_id.to_string(),
+                                            status: status_msg.to_string(),
+                                        });
+                                    }
                                     // Incremental token delivery in OpenCode 1.19.5
                                     "message.part.delta" => {
                                         if let Some(props) = event.properties.as_object() {
                                             let sid = props.get("sessionID").and_then(|s| s.as_str()).unwrap_or("");
-                                            if sid == target_session_id {
-                                                if let Some(delta) = props.get("delta").and_then(|d| d.as_str()) {
+                                            let mid = props.get("messageID").and_then(|s| s.as_str()).unwrap_or("");
+                                            let pid = props.get("partID").and_then(|s| s.as_str()).unwrap_or("");
+                                            let field = props.get("field").and_then(|s| s.as_str()).unwrap_or("");
+                                            if sid == target_session_id && !user_message_ids.contains(mid) {
+                                                if field == "reasoning" || reasoning_part_ids.contains(pid) {
+                                                    let _ = channel.send(DeveloperStreamEvent::Status {
+                                                        session_id: target_session_id.to_string(),
+                                                        status: "Gemma 4 is thinking...".to_string(),
+                                                    });
+                                                } else if let Some(delta) = props.get("delta").and_then(|d| d.as_str()) {
                                                     if first_token_time.is_none() {
                                                         first_token_time = Some(std::time::Instant::now());
                                                         eprintln!(
@@ -368,6 +440,13 @@ impl OpenCodeClient {
                                             let sid = props.get("sessionID").and_then(|s| s.as_str()).unwrap_or("");
                                             if sid == target_session_id {
                                                 if let Some(part_val) = props.get("part") {
+                                                    let part_msg_id = part_val
+                                                        .get("messageID")
+                                                        .and_then(|v| v.as_str())
+                                                        .unwrap_or("");
+                                                    if user_message_ids.contains(part_msg_id) {
+                                                        continue;
+                                                    }
                                                     if let Ok(part) = serde_json::from_value::<MessagePart>(part_val.clone()) {
                                                         match part {
                                                             MessagePart::Text { text, .. } => {
@@ -387,6 +466,15 @@ impl OpenCodeClient {
                                                                         delta,
                                                                     });
                                                                 }
+                                                            }
+                                                            MessagePart::Reasoning { id, .. } => {
+                                                                if !id.is_empty() {
+                                                                    reasoning_part_ids.insert(id);
+                                                                }
+                                                                let _ = channel.send(DeveloperStreamEvent::Status {
+                                                                    session_id: target_session_id.to_string(),
+                                                                    status: "Gemma 4 is thinking...".to_string(),
+                                                                });
                                                             }
                                                             MessagePart::Tool { tool, state, .. } => {
                                                                 let status = state
@@ -454,9 +542,14 @@ impl OpenCodeClient {
                                             .unwrap_or(target_session_id);
 
                                         if sid == target_session_id {
+                                            let friendly_status = if status_val == "busy" {
+                                                "Analyzing workspace...".to_string()
+                                            } else {
+                                                status_val.to_string()
+                                            };
                                             let _ = channel.send(DeveloperStreamEvent::Status {
                                                 session_id: target_session_id.to_string(),
-                                                status: status_val.to_string(),
+                                                status: friendly_status,
                                             });
 
                                             if status_val == "idle" {
@@ -477,6 +570,11 @@ impl OpenCodeClient {
                                         if let Some(info) = event.properties.get("info") {
                                             let sid = event.properties.get("sessionID").and_then(|s| s.as_str()).unwrap_or(target_session_id);
                                             let role = info.get("role").and_then(|r| r.as_str()).unwrap_or("");
+                                            if sid == target_session_id && role == "user" {
+                                                if let Some(mid) = info.get("id").and_then(|v| v.as_str()) {
+                                                    user_message_ids.insert(mid.to_string());
+                                                }
+                                            }
                                             let finish = info.get("finish").and_then(|f| f.as_str()).unwrap_or("");
                                             let is_completed = info.get("time").and_then(|t| t.get("completed")).is_some();
 
@@ -571,6 +669,242 @@ fn urlencoding_encode(s: &str) -> String {
         }
     }
     encoded
+}
+
+fn extract_provider_models(
+    provider_val: &serde_json::Value,
+    fallback_pid: Option<&str>,
+    out: &mut Vec<DiscoveredOpenCodeModel>,
+) {
+    let pid = provider_val
+        .get("id")
+        .and_then(|v| v.as_str())
+        .or(fallback_pid)
+        .unwrap_or("unknown")
+        .to_string();
+    let pname = provider_val
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&pid)
+        .to_string();
+    let is_local = pid.eq_ignore_ascii_case("ollama")
+        || pname.to_lowercase().contains("ollama")
+        || pname.to_lowercase().contains("local");
+
+    if let Some(models_obj) = provider_val.get("models").and_then(|v| v.as_object()) {
+        for (mid_key, m_val) in models_obj {
+            let mid = m_val
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or(mid_key.as_str())
+                .to_string();
+            let mname = m_val
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&mid)
+                .to_string();
+            let full_id = format!("{}/{}", pid, mid);
+            if !out.iter().any(|existing| existing.id == full_id) {
+                out.push(DiscoveredOpenCodeModel {
+                    id: full_id,
+                    provider_id: pid.clone(),
+                    provider_name: pname.clone(),
+                    model_id: mid,
+                    name: mname,
+                    is_local,
+                });
+            }
+        }
+    } else if let Some(models_arr) = provider_val.get("models").and_then(|v| v.as_array()) {
+        for m_val in models_arr {
+            if let Some(mid) = m_val.get("id").and_then(|v| v.as_str()) {
+                let mname = m_val
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(mid)
+                    .to_string();
+                let full_id = format!("{}/{}", pid, mid);
+                if !out.iter().any(|existing| existing.id == full_id) {
+                    out.push(DiscoveredOpenCodeModel {
+                        id: full_id,
+                        provider_id: pid.clone(),
+                        provider_name: pname.clone(),
+                        model_id: mid.to_string(),
+                        name: mname,
+                        is_local,
+                    });
+                }
+            }
+        }
+    }
+}
+
+pub fn read_local_opencode_config_models() -> Vec<DiscoveredOpenCodeModel> {
+    let mut out = Vec::new();
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_default();
+    if home.is_empty() {
+        return out;
+    }
+    let config_dir = std::path::PathBuf::from(home).join(".config").join("opencode");
+    for filename in ["opencode.jsonc", "opencode.json"] {
+        let path = config_dir.join(filename);
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        // Strip single-line // comments for JSONC support
+        let cleaned: String = raw
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&cleaned) else {
+            continue;
+        };
+        if let Some(providers) = val.get("provider").and_then(|v| v.as_object()) {
+            for (pid, p_val) in providers {
+                extract_provider_models(p_val, Some(pid.as_str()), &mut out);
+            }
+        }
+    }
+    out
+}
+
+fn format_provider_display_name(pid: &str) -> String {
+    match pid.to_lowercase().as_str() {
+        "opencode" => "OpenCode".to_string(),
+        "ollama" => "Ollama".to_string(),
+        "google" => "Google".to_string(),
+        "anthropic" => "Anthropic".to_string(),
+        "openai" => "OpenAI".to_string(),
+        "openrouter" => "OpenRouter".to_string(),
+        "groq" => "Groq".to_string(),
+        _ => {
+            let mut chars = pid.chars();
+            match chars.next() {
+                None => "Unknown".to_string(),
+                Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+            }
+        }
+    }
+}
+
+fn format_model_display_name(model_id: &str) -> String {
+    model_id
+        .split(['-', '_'])
+        .filter(|s| !s.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                None => String::new(),
+                Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Run `cmd /c opencode models` (on Windows) to discover all CLI-configured cloud & local models
+pub fn list_opencode_cli_models() -> Vec<DiscoveredOpenCodeModel> {
+    let mut out = Vec::new();
+    let enriched_path = crate::opencode::OpenCodeManager::build_enriched_path();
+
+    #[cfg(windows)]
+    let output = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        std::process::Command::new("cmd.exe")
+            .args(["/c", "opencode", "models"])
+            .env("PATH", &enriched_path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+    };
+
+    #[cfg(not(windows))]
+    let output = std::process::Command::new("opencode")
+        .arg("models")
+        .env("PATH", &enriched_path)
+        .output();
+
+    let Ok(out_res) = output else {
+        return out;
+    };
+    if !out_res.status.success() {
+        return out;
+    }
+
+    let text = String::from_utf8_lossy(&out_res.stdout);
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || !line.contains('/') {
+            continue;
+        }
+        let Some((pid, mid)) = line.split_once('/') else {
+            continue;
+        };
+        let pid = pid.trim();
+        let mid = mid.trim();
+        if pid.is_empty() || mid.is_empty() {
+            continue;
+        }
+        let full_id = format!("{}/{}", pid, mid);
+        if out.iter().any(|existing: &DiscoveredOpenCodeModel| existing.id == full_id) {
+            continue;
+        }
+        let is_local = pid.eq_ignore_ascii_case("ollama");
+        out.push(DiscoveredOpenCodeModel {
+            id: full_id,
+            provider_id: pid.to_string(),
+            provider_name: format_provider_display_name(pid),
+            model_id: mid.to_string(),
+            name: format_model_display_name(mid),
+            is_local,
+        });
+    }
+
+    out
+}
+
+/// Query local Ollama /api/tags endpoint for installed local models
+pub async fn list_ollama_tags_models() -> Vec<DiscoveredOpenCodeModel> {
+    let mut out = Vec::new();
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(1500))
+        .build()
+    else {
+        return out;
+    };
+
+    let Ok(resp) = client.get("http://127.0.0.1:11434/api/tags").send().await else {
+        return out;
+    };
+    if !resp.status().is_success() {
+        return out;
+    }
+    let Ok(val) = resp.json::<serde_json::Value>().await else {
+        return out;
+    };
+
+    if let Some(models) = val.get("models").and_then(|v| v.as_array()) {
+        for m in models {
+            if let Some(name) = m.get("name").and_then(|v| v.as_str()) {
+                let full_id = format!("ollama/{}", name);
+                if !out.iter().any(|existing: &DiscoveredOpenCodeModel| existing.id == full_id) {
+                    out.push(DiscoveredOpenCodeModel {
+                        id: full_id,
+                        provider_id: "ollama".to_string(),
+                        provider_name: "Ollama".to_string(),
+                        model_id: name.to_string(),
+                        name: name.to_string(),
+                        is_local: true,
+                    });
+                }
+            }
+        }
+    }
+
+    out
 }
 
 #[cfg(test)]

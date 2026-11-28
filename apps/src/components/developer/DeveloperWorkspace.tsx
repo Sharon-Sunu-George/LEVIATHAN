@@ -1,7 +1,9 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import {
-  AlertCircle,
+  ArrowRight,
   Bug,
+  ChevronDown,
+  ChevronRight,
   FolderGit2,
   FolderOpen,
   Layers,
@@ -11,8 +13,6 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { MarkdownRenderer } from "@/components/chat/MarkdownRenderer";
-import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
 import {
   AIInputSelector,
   type AttachedContextItem,
@@ -49,7 +49,11 @@ import {
   DeveloperStreamEvent,
   checkOpenCodeHealth,
   ensureOpenCodeStarted,
+  stopOpenCode,
   selectProjectDirectory,
+  listOpenCodeModels,
+  listOllamaInstalledModels,
+  getOpenCodeRecentLogs,
   listDeveloperSessions,
   createDeveloperSession,
   getDeveloperSessionMessages,
@@ -67,24 +71,40 @@ export interface DevModelConfig {
 
 export const DEV_MODEL_CONFIGS: DevModelConfig[] = [
   {
-    id: "ollama/qwen3.5:4b",
-    providerId: "ollama",
-    modelId: "qwen3.5:4b",
-    name: "Qwen 3.5 (4B)",
-  },
-  {
     id: "ollama/gemma4:e2b",
     providerId: "ollama",
     modelId: "gemma4:e2b",
     name: "Gemma 4 (e2b)",
   },
+  {
+    id: "ollama/qwen3.5:4b",
+    providerId: "ollama",
+    modelId: "qwen3.5:4b",
+    name: "Qwen 3.5 (4B)",
+  },
 ];
 
 export const DEVELOPER_MODELS: KokonutModelOption[] = [
   {
+    id: "ollama/gemma4:e2b",
+    name: "Gemma 4 (e2b)",
+    description: "Ollama · Local (Default)",
+    group: "Local Ollama Models",
+    providerID: "ollama",
+    modelID: "gemma4:e2b",
+    efforts: [
+      { id: "low", label: "Fast", hint: "Low-latency local edits." },
+      { id: "medium", label: "Balanced", hint: "Default coding agent." },
+    ],
+    defaultEffort: "medium",
+  },
+  {
     id: "ollama/qwen3.5:4b",
     name: "Qwen 3.5 (4B)",
-    description: "OpenCode • Local Ollama (Default)",
+    description: "Ollama · Local",
+    group: "Local Ollama Models",
+    providerID: "ollama",
+    modelID: "qwen3.5:4b",
     efforts: [
       { id: "low", label: "Fast", hint: "Direct tool calls." },
       { id: "medium", label: "Balanced", hint: "Default coding agent." },
@@ -92,31 +112,27 @@ export const DEVELOPER_MODELS: KokonutModelOption[] = [
     ],
     defaultEffort: "medium",
   },
-  {
-    id: "ollama/gemma4:e2b",
-    name: "Gemma 4 (e2b)",
-    description: "OpenCode • Lightweight Ollama",
-    efforts: [
-      { id: "low", label: "Fast", hint: "Low-latency local edits." },
-      { id: "medium", label: "Balanced", hint: "Default coding agent." },
-    ],
-    defaultEffort: "medium",
-  },
 ];
 
 const LOCAL_STORAGE_PROJECT_KEY = "leviathan_developer_project_dir";
 
-const DEV_QUICK_PROMPTS = [
+const DEV_QUICK_ACTIONS = [
   {
-    label: "Inspect repository structure and summarize key modules",
+    title: "Inspect repository structure",
+    subtitle: "Map entrypoints, packages, and key modules",
+    prompt: "Inspect repository structure and summarize key modules",
     icon: FolderGit2,
   },
   {
-    label: "Check git status and recent changes for potential bugs",
+    title: "Audit recent changes for bugs",
+    subtitle: "Check git status, diffs, and potential regressions",
+    prompt: "Check git status and recent changes for potential bugs",
     icon: Bug,
   },
   {
-    label: "Explain the architecture and data flow in this project",
+    title: "Explain architecture & data flow",
+    subtitle: "Trace how frontend, native bridge, and services connect",
+    prompt: "Explain the architecture and data flow in this project",
     icon: Layers,
   },
 ];
@@ -246,6 +262,9 @@ export function DeveloperWorkspace({
   const [health, setHealth] = useState<OpenCodeHealthStatus | null>(null);
   const [isStartingServer, setIsStartingServer] = useState(false);
 
+  const [filesExpanded, setFilesExpanded] = useState(true);
+  const [sessionsExpanded, setSessionsExpanded] = useState(true);
+
   const [internalModel, setInternalModel] = useState<ModelSelection>({
     model: DEV_MODEL_CONFIGS[0].id,
     effort: "medium",
@@ -271,12 +290,105 @@ export function DeveloperWorkspace({
   const [pendingPermission, setPendingPermission] =
     useState<PermissionRequest | null>(null);
   const [isRespondingPermission, setIsRespondingPermission] = useState(false);
+  const [lastCompletedDurationSec, setLastCompletedDurationSec] = useState<
+    number | null
+  >(null);
+  const [lastSubmittedPrompt, setLastSubmittedPrompt] = useState<string | null>(
+    null
+  );
+  const [stalledReason, setStalledReason] = useState<string | null>(null);
+  const [availableModels, setAvailableModels] =
+    useState<KokonutModelOption[]>(DEVELOPER_MODELS);
+  const [isRefreshingModels, setIsRefreshingModels] = useState(false);
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const skipNextSessionLoadRef = useRef(false);
+  const lastEventAtRef = useRef<number>(0);
+  const streamStartAtRef = useRef<number>(0);
+  const hasReceivedContentRef = useRef<boolean>(false);
 
   useEffect(() => {
     onStreamingChange?.(isStreaming);
   }, [isStreaming, onStreamingChange]);
+
+  // Inactivity Watchdog (90s cold-start before any token/tool arrives, 45s once streaming begins)
+  useEffect(() => {
+    if (!isStreaming) return;
+    const id = setInterval(() => {
+      const timeoutMs = hasReceivedContentRef.current ? 45000 : 90000;
+      if (
+        lastEventAtRef.current > 0 &&
+        Date.now() - lastEventAtRef.current >= timeoutMs
+      ) {
+        const timeoutSec = Math.round(timeoutMs / 1000);
+        setIsStreaming(false);
+        setStreamingStatus(null);
+        refreshHealth();
+        getOpenCodeRecentLogs()
+          .then((logs) => {
+            const errLine = [...logs]
+              .reverse()
+              .find((l) => /error|fail|exception|not found|unknown/i.test(l));
+            setStalledReason(
+              errLine
+                ? `OpenCode stalled (${activeDevModelLabel}): ${errLine}`
+                : `No response from OpenCode after ${timeoutSec}s (${activeModelKey}). Check OpenCode server logs or retry.`
+            );
+          })
+          .catch(() => {
+            setStalledReason(
+              `No response from OpenCode after ${timeoutSec}s (${activeModelKey}). Check OpenCode server logs or retry.`
+            );
+          });
+      }
+    }, 1000);
+    return () => clearInterval(id);
+  }, [isStreaming]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Sync models from OpenCode CLI / server / ~/.config/opencode
+  const syncOpenCodeModels = useCallback(async () => {
+    setIsRefreshingModels(true);
+    try {
+      const discovered = await listOpenCodeModels();
+      if (!discovered || discovered.length === 0) return;
+      const merged: KokonutModelOption[] = [...DEVELOPER_MODELS];
+      for (const m of discovered) {
+        if (!merged.some((e) => e.id === m.id)) {
+          const badge = m.is_local
+            ? "Ollama · Local"
+            : m.provider_name.toLowerCase() === "opencode"
+              ? "OpenCode · Cloud"
+              : `OpenCode · Cloud (${m.provider_name})`;
+          merged.push({
+            id: m.id,
+            name: m.name,
+            description: badge,
+            group: m.is_local ? "Local Ollama Models" : "OpenCode Models",
+            providerID: m.provider_id,
+            modelID: m.model_id,
+            efforts: [
+              { id: "low", label: "Fast", hint: "Direct tool calls." },
+              { id: "medium", label: "Balanced", hint: "Default coding agent." },
+              { id: "high", label: "Deep", hint: "Thorough multi-step planning." },
+            ],
+            defaultEffort: "medium",
+          });
+        }
+      }
+      // Group cleanly: Local Ollama Models first (keeping default gemma4:e2b at top), then OpenCode Models
+      const localModels = merged.filter((m) => m.group === "Local Ollama Models");
+      const openCodeModels = merged.filter((m) => m.group !== "Local Ollama Models");
+      setAvailableModels([...localModels, ...openCodeModels]);
+    } catch {
+      // Keep default local models if discovery fails
+    } finally {
+      setIsRefreshingModels(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    syncOpenCodeModels();
+  }, [syncOpenCodeModels]);
 
   const scrollToBottom = useCallback((smooth = true) => {
     messagesEndRef.current?.scrollIntoView({
@@ -345,6 +457,16 @@ export function DeveloperWorkspace({
     }
   };
 
+  const handleStopServer = async () => {
+    setIsStartingServer(true);
+    try {
+      await stopOpenCode();
+      await refreshHealth();
+    } finally {
+      setIsStartingServer(false);
+    }
+  };
+
   // Lazy start: only triggered once Developer Assistant is opened
   useEffect(() => {
     if (!isActive && !hasBeenActivatedRef.current) {
@@ -371,7 +493,7 @@ export function DeveloperWorkspace({
     }
 
     initialStart();
-    const interval = setInterval(refreshHealth, 8000);
+    const interval = setInterval(refreshHealth, 5000);
     return () => {
       mounted = false;
       clearInterval(interval);
@@ -415,6 +537,11 @@ export function DeveloperWorkspace({
       setMessages([]);
       return;
     }
+    // Prevent overwriting optimistic messages when a new session is created mid-submit
+    if (skipNextSessionLoadRef.current) {
+      skipNextSessionLoadRef.current = false;
+      return;
+    }
 
     let isMounted = true;
     setLoadingMessages(true);
@@ -450,6 +577,7 @@ export function DeveloperWorkspace({
         title,
         projectDir || undefined
       );
+      skipNextSessionLoadRef.current = true;
       setSessions((prev) => [session, ...prev]);
       setActiveSessionId(session.id);
       setMessages([]);
@@ -476,8 +604,13 @@ export function DeveloperWorkspace({
 
   const handleStreamEvent = useCallback(
     (assistantMsgId: string, event: DeveloperStreamEvent) => {
+      lastEventAtRef.current = Date.now();
+      setStalledReason(null);
+
       switch (event.type) {
         case "text_delta":
+          hasReceivedContentRef.current = true;
+          setStreamingStatus("Writing response...");
           setMessages((prev) =>
             prev.map((msg) => {
               if (msg.id !== assistantMsgId) return msg;
@@ -504,6 +637,7 @@ export function DeveloperWorkspace({
           break;
 
         case "tool_activity":
+          hasReceivedContentRef.current = true;
           setMessages((prev) =>
             prev.map((msg) => {
               if (msg.id !== assistantMsgId) return msg;
@@ -544,7 +678,9 @@ export function DeveloperWorkspace({
           break;
 
         case "status":
-          setStreamingStatus(event.status);
+          setStreamingStatus(
+            event.status === "busy" ? "Analyzing workspace..." : event.status
+          );
           break;
 
         case "error":
@@ -556,6 +692,11 @@ export function DeveloperWorkspace({
         case "done":
           setIsStreaming(false);
           setStreamingStatus(null);
+          if (streamStartAtRef.current > 0) {
+            setLastCompletedDurationSec(
+              Math.max(1, Math.round((Date.now() - streamStartAtRef.current) / 1000))
+            );
+          }
           loadSessions();
           break;
       }
@@ -580,6 +721,65 @@ export function DeveloperWorkspace({
         : "";
     const text = rawText + attachmentContext;
 
+    // 1. Immediately clear input & show optimistic user + assistant turn
+    if (!overrideText) setInputPrompt("");
+    setAttachments([]);
+    setLastSubmittedPrompt(rawText);
+    setLastCompletedDurationSec(null);
+    setStalledReason(null);
+    streamStartAtRef.current = Date.now();
+    lastEventAtRef.current = Date.now();
+    hasReceivedContentRef.current = false;
+    setIsStreaming(true);
+    setStreamError(null);
+    setPendingPermission(null);
+    setStreamingStatus(
+      serverReady
+        ? `Waiting for ${activeDevModelLabel}...`
+        : "Connecting to OpenCode..."
+    );
+
+    const optimisticUserId = `user_${Date.now()}`;
+    const assistantMsgId = `asst_${Date.now()}`;
+    const userMessage: OpenCodeMessage = {
+      id: optimisticUserId,
+      sessionID: activeSessionId || "pending",
+      role: "user",
+      parts: [{ type: "text", text }],
+      time: Date.now(),
+    };
+    const assistantMessage: OpenCodeMessage = {
+      id: assistantMsgId,
+      sessionID: activeSessionId || "pending",
+      role: "assistant",
+      parts: [],
+      time: Date.now(),
+    };
+    setMessages((prev) => [...prev, userMessage, assistantMessage]);
+
+    // 2. Ensure OpenCode is booted if user submitted while starting/offline
+    if (!serverReady) {
+      try {
+        setIsStartingServer(true);
+        const booted = await ensureOpenCodeStarted();
+        setHealth(booted);
+        onHealthChange?.(booted);
+        if (!booted.healthy) {
+          throw new Error(booted.error || "OpenCode failed to start");
+        }
+        setStreamingStatus("Thinking / Analyzing workspace...");
+      } catch (err) {
+        const errStr = err instanceof Error ? err.message : String(err);
+        setStreamError(errStr);
+        setStreamingStatus(null);
+        setIsStreaming(false);
+        return;
+      } finally {
+        setIsStartingServer(false);
+      }
+    }
+
+    // 3. Create OpenCode session if needed without wiping optimistic messages
     let targetSessionId = activeSessionId;
     if (!targetSessionId) {
       try {
@@ -588,44 +788,49 @@ export function DeveloperWorkspace({
           title,
           projectDir || undefined
         );
+        skipNextSessionLoadRef.current = true;
         setSessions((prev) => [session, ...prev]);
         setActiveSessionId(session.id);
         targetSessionId = session.id;
       } catch (err) {
-        setStreamError(`Failed to create session: ${err}`);
+        const errStr = err instanceof Error ? err.message : String(err);
+        setStreamError(`Failed to create session: ${errStr}`);
+        setStreamingStatus(null);
+        setIsStreaming(false);
         return;
       }
     }
 
-    const userMessage: OpenCodeMessage = {
-      id: `user_${Date.now()}`,
-      sessionID: targetSessionId,
-      role: "user",
-      parts: [{ type: "text", text }],
-      time: Date.now(),
-    };
+    const selectedOption = availableModels.find((m) => m.id === activeModelKey);
+    let chosenProviderId = selectedOption?.providerID;
+    let chosenModelId = selectedOption?.modelID;
+    if (!chosenProviderId || !chosenModelId) {
+      if (activeModelKey.includes("/")) {
+        const [parsedProviderId, ...restModelParts] = activeModelKey.split("/");
+        chosenProviderId = parsedProviderId;
+        chosenModelId = restModelParts.join("/");
+      } else {
+        chosenProviderId = "ollama";
+        chosenModelId = "gemma4:e2b";
+      }
+    }
 
-    const assistantMsgId = `asst_${Date.now()}`;
-    const assistantMessage: OpenCodeMessage = {
-      id: assistantMsgId,
-      sessionID: targetSessionId,
-      role: "assistant",
-      parts: [],
-      time: Date.now(),
-    };
-
-    setMessages((prev) => [...prev, userMessage, assistantMessage]);
-    if (!overrideText) setInputPrompt("");
-    setAttachments([]);
-
-    setIsStreaming(true);
-    setStreamingStatus("Analyzing workspace...");
-    setStreamError(null);
-    setPendingPermission(null);
-
-    const chosenModel =
-      DEV_MODEL_CONFIGS.find((m) => m.id === activeModelKey) ||
-      DEV_MODEL_CONFIGS[0];
+    // Validate local Ollama model availability before dispatching to OpenCode
+    if (chosenProviderId === "ollama") {
+      try {
+        const installed = await listOllamaInstalledModels();
+        if (installed.length > 0 && !installed.includes(chosenModelId)) {
+          setStreamError(
+            `Model ${chosenModelId} is not installed in Ollama — switch to an installed model like gemma4:e2b`
+          );
+          setStreamingStatus(null);
+          setIsStreaming(false);
+          return;
+        }
+      } catch {
+        // Ignore if Ollama tag check fails and let OpenCode handle it
+      }
+    }
 
     try {
       await streamDeveloperPrompt(
@@ -635,8 +840,8 @@ export function DeveloperWorkspace({
           handleStreamEvent(assistantMsgId, event);
         },
         {
-          providerID: chosenModel.providerId,
-          modelID: chosenModel.modelId,
+          providerID: chosenProviderId,
+          modelID: chosenModelId,
         },
         projectDir || undefined
       );
@@ -686,7 +891,6 @@ export function DeveloperWorkspace({
     ? projectDir.split(/[\\/]/).filter(Boolean).pop() || projectDir
     : null;
 
-  // Build AIStateLoading steps from live streaming state
   const liveAgentSteps: AgentStep[] = useMemo(() => {
     if (!isStreaming) return [];
     const lastMsg = messages[messages.length - 1];
@@ -700,7 +904,7 @@ export function DeveloperWorkspace({
     const steps: AgentStep[] = [
       {
         id: "plan",
-        label: streamingStatus || "Reasoning",
+        label: streamingStatus || `Waiting for ${activeDevModelLabel}...`,
         status: toolParts.length > 0 || hasText ? "done" : "running",
         detail: projectDir ? [`workspace: ${folderBasename}`] : undefined,
       },
@@ -719,7 +923,9 @@ export function DeveloperWorkspace({
           toolParts.length > 1 ? "s" : ""
         }`,
         status: anyRunning ? "running" : "done",
-        detail: toolParts.map((t) => `${t.tool}: ${t.state?.status || "running"}`),
+        detail: toolParts.map(
+          (t) => `${t.tool}: ${t.state?.status || "running"}`
+        ),
       });
     }
 
@@ -740,7 +946,8 @@ export function DeveloperWorkspace({
         acc +
         m.parts.reduce(
           (pAcc, p) =>
-            pAcc + (p.type === "text" ? ((p as { text?: string }).text || "").length : 120),
+            pAcc +
+            (p.type === "text" ? ((p as { text?: string }).text || "").length : 120),
           0
         ),
       0
@@ -761,7 +968,7 @@ export function DeveloperWorkspace({
             attachments.reduce((a, b) => a + (b.content?.length || 0), 0)) /
             4
         ),
-        color: "bg-cyan-500",
+        color: "bg-zinc-300",
       },
     ];
   }, [messages, inputPrompt, attachments]);
@@ -772,7 +979,8 @@ export function DeveloperWorkspace({
         command: "/review",
         label: "Code Review",
         description: "Review git diff or workspace files",
-        insertText: "Review the recent changes in this workspace for bugs and edge cases.",
+        insertText:
+          "Review the recent changes in this workspace for bugs and edge cases.",
       },
       {
         command: "/test",
@@ -784,7 +992,8 @@ export function DeveloperWorkspace({
         command: "/explain",
         label: "Explain Repo",
         description: "Summarize architecture & entrypoints",
-        insertText: "Explain the folder structure and core entrypoints of this repository.",
+        insertText:
+          "Explain the folder structure and core entrypoints of this repository.",
       },
       {
         command: "/new",
@@ -796,7 +1005,6 @@ export function DeveloperWorkspace({
     [handleNewSession]
   );
 
-  // Convert PermissionRequest to AIToolApproval ToolCall shape
   const approvalCalls: ApprovalToolCall[] = useMemo(() => {
     if (!pendingPermission) return [];
     return [
@@ -807,7 +1015,11 @@ export function DeveloperWorkspace({
         input:
           typeof pendingPermission.pattern === "string"
             ? pendingPermission.pattern
-            : JSON.stringify(pendingPermission.metadata ?? pendingPermission.pattern ?? {}, null, 2),
+            : JSON.stringify(
+                pendingPermission.metadata ?? pendingPermission.pattern ?? {},
+                null,
+                2
+              ),
         destructive: isDestructivePermission(pendingPermission),
         state: "approval-requested",
       },
@@ -817,7 +1029,7 @@ export function DeveloperWorkspace({
   const serverReady = health?.healthy === true;
 
   const activeDevModelLabel =
-    DEVELOPER_MODELS.find((m) => m.id === activeModelKey)?.name ?? activeModelKey;
+    availableModels.find((m) => m.id === activeModelKey)?.name ?? activeModelKey;
 
   useEffect(() => {
     onInspectorStateChange?.({
@@ -837,163 +1049,257 @@ export function DeveloperWorkspace({
   ]);
 
   return (
-    <div className="flex h-full w-full overflow-hidden bg-background">
-      {/* Collapsible Left Navigator Sidebar (250px) */}
+    <div className="flex h-full w-full overflow-hidden bg-[#0F1013] text-[#E4E4E7]">
+      {/* Left Explorer Sidebar (260px, #0A0A0C) */}
       {sidebarOpen && (
-        <aside className="flex w-[250px] shrink-0 flex-col border-r border-border bg-sidebar">
-          {/* Active Workspace Picker */}
-          <div className="space-y-2.5 border-b border-border p-3">
-            <div className="flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
-              <span>Workspace</span>
-              {projectDir && (
-                <Badge variant="emerald" className="h-4 px-1 text-[9px]">
-                  Mounted
-                </Badge>
+        <aside className="flex w-[260px] shrink-0 flex-col border-r border-white/[0.08] bg-[#0A0A0C]">
+          {/* Consolidated Workspace & OpenCode Runtime Header */}
+          <div className="space-y-2.5 border-b border-white/[0.08] p-3">
+            <div className="rounded-xl border border-white/[0.08] bg-[#16181D] p-2.5">
+              {projectDir ? (
+                <div
+                  className="flex items-center justify-between gap-2"
+                  title={projectDir}
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                    <span className="truncate font-mono text-[12px] font-medium text-zinc-100">
+                      {folderBasename}
+                    </span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={handleSelectProject}
+                      className="rounded px-1.5 py-0.5 text-[11px] text-zinc-400 transition-colors hover:bg-white/[0.06] hover:text-zinc-100 cursor-pointer"
+                    >
+                      Switch
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleClearProject}
+                      className="rounded p-0.5 text-zinc-500 transition-colors hover:bg-white/[0.06] hover:text-zinc-200 cursor-pointer"
+                      title="Unmount workspace"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleSelectProject}
+                  className="flex w-full items-center gap-2 text-left text-[12px] text-zinc-300 transition-colors hover:text-white cursor-pointer"
+                >
+                  <FolderOpen className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                  <span>Select Project Folder...</span>
+                </button>
+              )}
+
+              {/* Inline OpenCode Engine Row */}
+              <div className="mt-2 flex items-center justify-between border-t border-white/[0.06] pt-2 text-[11px]">
+                <span className="flex items-center gap-1.5 font-mono text-zinc-400">
+                  <span
+                    className={cn(
+                      "h-1.5 w-1.5 rounded-full",
+                      serverReady
+                        ? "bg-[#10B981]"
+                        : isStartingServer
+                          ? "bg-zinc-400 animate-pulse"
+                          : "bg-zinc-600"
+                    )}
+                  />
+                  <span>127.0.0.1:4096</span>
+                </span>
+                {serverReady ? (
+                  <button
+                    type="button"
+                    onClick={handleStopServer}
+                    disabled={isStartingServer}
+                    className="rounded px-1.5 py-0.5 text-[10.5px] text-zinc-400 transition-colors hover:bg-white/[0.06] hover:text-zinc-100 cursor-pointer"
+                  >
+                    Stop
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleStartServer}
+                    disabled={isStartingServer}
+                    className="rounded px-1.5 py-0.5 text-[10.5px] text-zinc-300 transition-colors hover:bg-white/[0.06] hover:text-white cursor-pointer"
+                  >
+                    {isStartingServer ? "Starting..." : "Start"}
+                  </button>
+                )}
+              </div>
+              {!serverReady && health?.error && (
+                <p
+                  className="mt-1.5 break-words font-mono text-[10.5px] leading-snug text-red-400/90"
+                  title={health.error}
+                >
+                  {health.error}
+                </p>
               )}
             </div>
 
-            {projectDir ? (
-              <div
-                className="flex items-center justify-between rounded-lg border border-border bg-background/60 px-2.5 py-1.5 dark:border-white/[0.08]"
-                title={projectDir}
-              >
-                <div className="flex min-w-0 items-center gap-2">
-                  <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
-                  <span className="truncate font-mono text-[11px] font-medium text-foreground">
-                    {folderBasename}
-                  </span>
-                </div>
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={handleSelectProject}
-                    className="rounded px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
-                    title="Change folder"
-                  >
-                    Switch
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleClearProject}
-                    className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
-                    title="Unmount workspace"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={handleSelectProject}
-                className="w-full justify-start gap-2 border-dashed"
-              >
-                <FolderOpen className="h-3.5 w-3.5 text-emerald-500" />
-                <span>Select Project Folder...</span>
-              </Button>
-            )}
-
+            {/* Clean Monochrome New Coding Session Button */}
             <button
               type="button"
               onClick={handleNewSession}
               disabled={isStreaming || !serverReady}
-              className="flex h-8 w-full items-center justify-between rounded-lg border border-emerald-500/25 bg-emerald-500/12 px-2.5 text-xs font-medium text-emerald-700 transition-colors duration-150 hover:bg-emerald-500/20 disabled:opacity-45 dark:text-emerald-300 dark:shadow-[inset_0_1px_0_0_rgba(16,185,129,0.15)] cursor-pointer"
+              className="flex h-9 w-full items-center justify-between rounded-lg border border-white/[0.08] bg-white/[0.05] px-3 text-[13px] font-medium text-zinc-100 transition-colors duration-150 hover:bg-white/[0.09] disabled:opacity-45 cursor-pointer"
             >
               <span className="flex items-center gap-2">
-                <Plus className="h-3.5 w-3.5" />
+                <Plus className="h-3.5 w-3.5 text-zinc-400" />
                 <span>New Coding Session</span>
               </span>
-              <kbd className="font-mono text-[10px] opacity-75">Ctrl N</kbd>
+              <kbd className="font-mono text-[11px] text-zinc-500">Ctrl N</kbd>
             </button>
           </div>
 
-          {/* OpenCode Session History */}
-          <div className="flex-1 overflow-y-auto p-2">
-            <div className="px-2.5 py-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
-              Sessions
+          {/* Collapsible FILES & SESSIONS */}
+          <div className="flex-1 space-y-3 overflow-y-auto px-2.5 py-3">
+            {/* FILES Section */}
+            <div>
+              <button
+                type="button"
+                onClick={() => setFilesExpanded((v) => !v)}
+                className="flex w-full items-center gap-1 px-1.5 py-1 text-[10.5px] font-semibold uppercase tracking-[0.1em] text-zinc-500 hover:text-zinc-300 cursor-pointer"
+              >
+                {filesExpanded ? (
+                  <ChevronDown className="h-3 w-3" />
+                ) : (
+                  <ChevronRight className="h-3 w-3" />
+                )}
+                <span>Files</span>
+              </button>
+              {filesExpanded && (
+                <div className="mt-1 space-y-0.5 px-1.5">
+                  {projectDir ? (
+                    <div className="rounded-lg border border-white/[0.06] bg-white/[0.02] px-2.5 py-2 text-[12px] text-zinc-400">
+                      <div className="flex items-center gap-2 font-mono text-zinc-200">
+                        <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                        <span className="truncate">{folderBasename}/</span>
+                      </div>
+                      <p className="mt-1 truncate font-mono text-[10.5px] text-zinc-500">
+                        {projectDir}
+                      </p>
+                    </div>
+                  ) : (
+                    <p className="px-1.5 py-1.5 text-[12px] text-zinc-500">
+                      No folder mounted.
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
-            {loadingSessions ? (
-              <div className="px-2.5 py-3 text-xs text-muted-foreground">
-                Loading sessions...
-              </div>
-            ) : sessions.length === 0 ? (
-              <div className="px-2.5 py-4 text-xs text-muted-foreground">
-                No sessions in this workspace yet.
-              </div>
-            ) : (
-              <div className="space-y-0.5">
-                {sessions.map((sess) => {
-                  const selected = sess.id === activeSessionId;
-                  return (
-                    <button
-                      key={sess.id}
-                      type="button"
-                      onClick={() => !isStreaming && setActiveSessionId(sess.id)}
-                      className={cn(
-                        "flex w-full items-center justify-between rounded-md border-l-2 px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer",
-                        selected
-                          ? "border-l-emerald-500 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 font-medium"
-                          : "border-l-transparent text-muted-foreground hover:bg-accent/50 hover:text-foreground"
-                      )}
-                    >
-                      <span className="flex min-w-0 items-center gap-2">
-                        <Terminal className="h-3 w-3 shrink-0 opacity-70" />
-                        <span className="truncate">
-                          {sess.title || "Untitled Session"}
-                        </span>
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
+
+            {/* SESSIONS Section */}
+            <div>
+              <button
+                type="button"
+                onClick={() => setSessionsExpanded((v) => !v)}
+                className="flex w-full items-center gap-1 px-1.5 py-1 text-[10.5px] font-semibold uppercase tracking-[0.1em] text-zinc-500 hover:text-zinc-300 cursor-pointer"
+              >
+                {sessionsExpanded ? (
+                  <ChevronDown className="h-3 w-3" />
+                ) : (
+                  <ChevronRight className="h-3 w-3" />
+                )}
+                <span>Sessions</span>
+              </button>
+              {sessionsExpanded && (
+                <div className="mt-1 space-y-0.5">
+                  {loadingSessions ? (
+                    <div className="px-2.5 py-2 text-[12.5px] text-zinc-500">
+                      Loading sessions...
+                    </div>
+                  ) : sessions.length === 0 ? (
+                    <div className="px-2.5 py-2 text-[12.5px] text-zinc-500">
+                      No sessions yet.
+                    </div>
+                  ) : (
+                    sessions.map((sess) => {
+                      const selected = sess.id === activeSessionId;
+                      return (
+                        <button
+                          key={sess.id}
+                          type="button"
+                          onClick={() => !isStreaming && setActiveSessionId(sess.id)}
+                          className={cn(
+                            "flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[13px] transition-colors cursor-pointer",
+                            selected
+                              ? "bg-white/[0.08] font-medium text-white"
+                              : "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-100"
+                          )}
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <Terminal className="h-3.5 w-3.5 shrink-0 opacity-60" />
+                            <span className="truncate">
+                              {sess.title || "Untitled Session"}
+                            </span>
+                          </span>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              )}
+            </div>
           </div>
         </aside>
       )}
 
-      {/* Main Workspace Canvas */}
-      <section className="canvas-ambient-glow relative flex min-w-0 flex-1 flex-col bg-background">
-        <div className="flex-1 overflow-y-auto px-5 pt-6 pb-4">
-          <div className="mx-auto w-full max-w-[820px]">
+      {/* Main Workbench Canvas (#0F1013) */}
+      <section className="relative flex min-w-0 flex-1 flex-col bg-[#0F1013]">
+        <div className="flex-1 overflow-y-auto pt-6 pb-4">
+          <div className="mx-auto w-full max-w-[780px] px-6">
             {loadingMessages ? (
-              <div className="py-12 text-center text-xs text-muted-foreground">
+              <div className="py-12 text-center text-xs text-zinc-500">
                 Loading session history...
               </div>
-            ) : messages.length === 0 ? (
-              <div className="flex min-h-[54vh] flex-col items-center justify-center text-center">
-                <div className="mb-3.5 inline-flex h-10 w-10 items-center justify-center rounded-xl border border-emerald-500/25 bg-emerald-500/10 shadow-sm">
-                  <Terminal className="h-4 w-4 text-emerald-500" />
+            ) : messages.length === 0 && !isStreaming ? (
+              <div className="mx-auto flex min-h-[56vh] max-w-[680px] flex-col justify-center">
+                <div className="mb-4 inline-flex h-9 w-9 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.04]">
+                  <Terminal className="h-4 w-4 text-zinc-200" />
                 </div>
-                <h1 className="text-base font-semibold tracking-tight text-foreground">
+                <h1 className="text-[18px] font-medium tracking-tight text-zinc-100">
                   LEVIATHAN Developer
                 </h1>
-                <p className="mt-1 max-w-md text-xs text-muted-foreground">
-                  {projectDir
-                    ? `Active workspace: ${projectDir}`
-                    : "Select a repository folder in the sidebar to inspect files, diffs, and run commands."}
+                <p className="mt-1 font-mono text-[12px] text-zinc-500">
+                  {projectDir || "Select a project folder in the explorer to begin."}
                 </p>
 
-                <div className="mt-6 flex flex-wrap items-center justify-center gap-2">
-                  {DEV_QUICK_PROMPTS.map((item) => {
-                    const Icon = item.icon;
+                {/* 3 Structured Horizontal Action Rows */}
+                <div className="mt-6 divide-y divide-white/[0.07] overflow-hidden rounded-xl border border-white/[0.08] bg-[#16181D]">
+                  {DEV_QUICK_ACTIONS.map((action) => {
+                    const Icon = action.icon;
                     return (
                       <button
-                        key={item.label}
+                        key={action.title}
                         type="button"
-                        onClick={() => handleSendPrompt(item.label)}
-                        disabled={!serverReady}
-                        className="inline-flex items-center gap-2 rounded-lg border border-border bg-black/[0.02] px-3 py-2 text-[11px] font-medium text-muted-foreground transition-all duration-150 hover:border-emerald-500/35 hover:bg-black/[0.05] hover:text-foreground dark:border-white/[0.07] dark:bg-white/[0.025] dark:hover:border-emerald-500/35 dark:hover:bg-white/[0.06] dark:text-zinc-300 dark:hover:text-white cursor-pointer disabled:opacity-40"
+                        onClick={() => handleSendPrompt(action.prompt)}
+                        disabled={isStreaming}
+                        className="group flex w-full items-center justify-between px-4 py-3 text-left transition-colors duration-150 hover:bg-white/[0.04] disabled:opacity-40 cursor-pointer"
                       >
-                        <Icon className="h-3.5 w-3.5 shrink-0 text-emerald-500/80" />
-                        <span>{item.label}</span>
+                        <div className="flex items-center gap-3">
+                          <Icon className="h-4 w-4 shrink-0 text-zinc-400 group-hover:text-zinc-200" />
+                          <div>
+                            <div className="text-[13px] font-medium text-zinc-200 group-hover:text-white">
+                              {action.title}
+                            </div>
+                            <div className="text-[11.5px] text-zinc-500">
+                              {action.subtitle}
+                            </div>
+                          </div>
+                        </div>
+                        <ArrowRight className="h-3.5 w-3.5 text-zinc-600 transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-zinc-300" />
                       </button>
                     );
                   })}
                 </div>
               </div>
             ) : (
-              <div className="space-y-5">
+              <div className="space-y-6 pb-4">
                 {messages.map((msg, msgIdx) => {
                   const isUser = msg.role === "user";
                   const isLastAssistant =
@@ -1011,19 +1317,15 @@ export function DeveloperWorkspace({
                     return (
                       <div
                         key={msg.id}
-                        className="flex items-start gap-3 rounded-lg border border-border bg-card px-4 py-3 dark:border-white/[0.07]"
+                        className="rounded-lg border border-white/[0.08] bg-[#16181D] px-4 py-3"
                       >
-                        <span className="mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded bg-emerald-500/15 font-mono text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
-                          U
-                        </span>
-                        <div className="min-w-0 flex-1 whitespace-pre-wrap text-[13.5px] leading-relaxed text-foreground">
+                        <div className="min-w-0 whitespace-pre-wrap text-[13.5px] leading-relaxed text-zinc-100">
                           {textParts.map((p) => p.text).join("\n")}
                         </div>
                       </div>
                     );
                   }
 
-                  // Group tool parts into ToolCallItems, CodeRuns, and DiffReviews
                   const bashTools = toolParts.filter((t) => isBashTool(t.tool));
                   const editTools = toolParts.filter((t) => isEditTool(t.tool));
                   const generalTools = toolParts.filter(
@@ -1049,89 +1351,108 @@ export function DeveloperWorkspace({
                     .map(buildDiffFileFromTool)
                     .filter((f): f is FileChange => f !== null);
 
-                  const activeDevModelName =
-                    DEVELOPER_MODELS.find((m) => m.id === activeModelKey)?.name ??
-                    activeModelKey;
-
                   return (
-                    <div
-                      key={msg.id}
-                      className="flex flex-col items-start"
-                    >
-                      <div className="mb-2 flex items-center gap-2 text-xs text-muted-foreground">
-                        <span className="inline-flex h-5 w-5 items-center justify-center rounded-md border border-emerald-500/25 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
+                    <div key={msg.id} className="flex flex-col items-start">
+                      <div className="mb-2 flex items-center gap-2 text-xs text-zinc-400">
+                        <span className="inline-flex h-5 w-5 items-center justify-center rounded border border-white/[0.08] bg-[#16181D] text-zinc-300">
                           <Terminal className="h-3 w-3" />
                         </span>
-                        <span className="font-medium text-foreground/85">
+                        <span className="font-medium text-zinc-200">
                           OpenCode
                         </span>
-                        <span className="text-muted-foreground/50">·</span>
-                        <span className="font-mono text-[11px] text-muted-foreground">
-                          {activeDevModelName}
+                        <span className="text-zinc-600">·</span>
+                        <span className="font-mono text-[11px] text-zinc-500">
+                          {activeDevModelLabel}
                         </span>
                       </div>
 
-                      <div className="w-full space-y-3 pl-7">
-                          {isLastAssistant &&
-                            isStreaming &&
-                            liveAgentSteps.length > 0 && (
+                      <div className="w-full space-y-3 text-left items-start pl-7">
+                        {isLastAssistant &&
+                          isStreaming &&
+                          liveAgentSteps.length === 0 && (
+                            <div className="flex items-center gap-2 text-[13px] text-zinc-400">
+                              <span className="h-1.5 w-1.5 rounded-full bg-[#10B981] animate-pulse" />
+                              <span>
+                                {streamingStatus || `Waiting for ${activeDevModelLabel}...`}
+                              </span>
+                            </div>
+                          )}
+
+                        {isLastAssistant &&
+                          !isStreaming &&
+                          lastCompletedDurationSec !== null &&
+                          textParts.length > 0 && (
+                            <div className="text-[11px] font-mono text-zinc-500">
+                              Completed in {lastCompletedDurationSec}s
+                            </div>
+                          )}
+
+                        {isLastAssistant &&
+                          isStreaming &&
+                          liveAgentSteps.length > 0 && (
+                            <div className="w-full text-left">
                               <AIStateLoading
                                 steps={liveAgentSteps}
                                 collapseWhenDone
+                                className="mx-0 max-w-none justify-start"
                               />
-                            )}
-
-                          {mappedToolCalls.length > 0 && (
-                            <AIToolCalls calls={mappedToolCalls} />
+                            </div>
                           )}
 
-                          {bashTools.map((bt, bIdx) => {
-                            const inp = bt.state?.input as
-                              | { command?: string }
-                              | string
-                              | undefined;
-                            const cmd =
-                              typeof inp === "string"
-                                ? inp
-                                : inp?.command || JSON.stringify(inp ?? "");
-                            const out =
-                              typeof bt.state?.output === "string"
-                                ? bt.state.output
-                                : bt.state?.error || "";
-                            const st =
-                              bt.state?.status === "error"
-                                ? "error"
-                                : bt.state?.status === "completed" ||
-                                    bt.state?.status === "done"
-                                  ? "done"
-                                  : "running";
-                            return (
-                              <AICodeRun
-                                key={bt.callID || bt.id || `${msg.id}-bash-${bIdx}`}
-                                filename="terminal"
-                                code={cmd}
-                                stdout={out}
-                                status={st}
-                              />
-                            );
-                          })}
+                        {mappedToolCalls.length > 0 && (
+                          <AIToolCalls calls={mappedToolCalls} />
+                        )}
 
-                          {diffFiles.length > 0 && (
-                            <AIDiffReview files={diffFiles} />
-                          )}
-
-                          {textParts.length > 0 && (
-                            <MarkdownRenderer
-                              content={textParts.map((p) => p.text).join("")}
+                        {bashTools.map((bt, bIdx) => {
+                          const inp = bt.state?.input as
+                            | { command?: string }
+                            | string
+                            | undefined;
+                          const cmd =
+                            typeof inp === "string"
+                              ? inp
+                              : inp?.command || JSON.stringify(inp ?? "");
+                          const out =
+                            typeof bt.state?.output === "string"
+                              ? bt.state.output
+                              : bt.state?.error || "";
+                          const st =
+                            bt.state?.status === "error"
+                              ? "error"
+                              : bt.state?.status === "completed" ||
+                                  bt.state?.status === "done"
+                                ? "done"
+                                : "running";
+                          return (
+                            <AICodeRun
+                              key={
+                                bt.callID || bt.id || `${msg.id}-bash-${bIdx}`
+                              }
+                              filename="terminal"
+                              code={cmd}
+                              stdout={out}
+                              status={st}
                             />
-                          )}
-                        </div>
+                          );
+                        })}
+
+                        {diffFiles.length > 0 && (
+                          <AIDiffReview files={diffFiles} />
+                        )}
+
+                        {textParts.length > 0 && (
+                          <MarkdownRenderer
+                            content={textParts.map((p) => p.text).join("")}
+                            className="text-[14px] leading-relaxed text-[#E4E4E7]"
+                          />
+                        )}
+                      </div>
                     </div>
                   );
                 })}
 
                 {pendingPermission && (
-                  <div className="space-y-2 rounded-lg border border-amber-500/30 bg-card p-3">
+                  <div className="space-y-2 rounded-xl border border-white/[0.1] bg-[#16181D] p-3">
                     <AIToolApproval
                       calls={approvalCalls}
                       onRespond={(_id, approved, always) => {
@@ -1143,8 +1464,8 @@ export function DeveloperWorkspace({
                       }}
                     />
                     {isDestructivePermission(pendingPermission) && (
-                      <div className="flex items-center justify-between border-t border-border/60 pt-2">
-                        <span className="text-[11px] text-muted-foreground">
+                      <div className="flex items-center justify-between border-t border-white/[0.06] pt-2">
+                        <span className="text-[11px] text-zinc-400">
                           Destructive action: press and hold to confirm once
                         </span>
                         <HoldButton
@@ -1161,9 +1482,42 @@ export function DeveloperWorkspace({
                   </div>
                 )}
 
+                {stalledReason && (
+                  <div className="flex flex-col items-start gap-2.5 rounded-xl border border-amber-500/25 bg-[#16181D] px-4 py-3 text-left text-xs text-zinc-300">
+                    <span>{stalledReason}</span>
+                    <div className="flex items-center gap-2">
+                      {lastSubmittedPrompt && (
+                        <button
+                          type="button"
+                          onClick={() => handleSendPrompt(lastSubmittedPrompt)}
+                          className="rounded-lg border border-white/[0.1] bg-white/[0.06] px-2.5 py-1 text-[11px] font-medium text-zinc-100 hover:bg-white/[0.1] cursor-pointer"
+                        >
+                          Retry Prompt
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={handleStartServer}
+                        className="rounded-lg border border-white/[0.1] px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-white/[0.06] cursor-pointer"
+                      >
+                        Restart OpenCode
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {streamError && (
-                  <div className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-                    {streamError}
+                  <div className="flex items-center justify-between gap-3 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                    <span>{streamError}</span>
+                    {lastSubmittedPrompt && !isStreaming && (
+                      <button
+                        type="button"
+                        onClick={() => handleSendPrompt(lastSubmittedPrompt)}
+                        className="shrink-0 rounded border border-destructive/40 px-2 py-0.5 text-[11px] font-medium hover:bg-destructive/20 cursor-pointer"
+                      >
+                        Retry
+                      </button>
+                    )}
                   </div>
                 )}
 
@@ -1173,30 +1527,30 @@ export function DeveloperWorkspace({
           </div>
         </div>
 
-        {/* Floating Bottom Composer Capsule */}
-        <div className="shrink-0 bg-gradient-to-t from-background via-background/95 to-transparent px-5 pt-2 pb-4">
-          <div className="mx-auto w-full max-w-[820px] space-y-2">
+        {/* Sleek Floating Composer & Subtle Status Pill (No Loud Yellow Banner) */}
+        <div className="shrink-0 bg-gradient-to-t from-[#0F1013] via-[#0F1013]/95 to-transparent px-6 pt-2 pb-5">
+          <div className="mx-auto flex w-full max-w-[760px] flex-col items-center gap-2">
             {!serverReady && (
-              <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-600 dark:text-amber-400">
-                <span className="flex items-center gap-2">
-                  <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-                  <span>
-                    {isStartingServer
-                      ? "Starting OpenCode engine (:4096)..."
-                      : "OpenCode engine (:4096) is offline."}
-                  </span>
+              <button
+                type="button"
+                onClick={handleStartServer}
+                disabled={isStartingServer}
+                className="inline-flex items-center gap-2 rounded-full border border-white/[0.08] bg-[#16181D] px-3 py-1 font-mono text-[11px] text-zinc-400 transition-colors hover:border-white/[0.16] hover:text-zinc-200 cursor-pointer"
+              >
+                <span
+                  className={cn(
+                    "h-1.5 w-1.5 rounded-full",
+                    isStartingServer
+                      ? "bg-[#10B981] animate-pulse"
+                      : "bg-zinc-500"
+                  )}
+                />
+                <span>
+                  {isStartingServer
+                    ? "Starting :4096..."
+                    : "Offline — Click to Start :4096"}
                 </span>
-                {!isStartingServer && (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={handleStartServer}
-                    className="h-6 px-2 text-[11px]"
-                  >
-                    Start Server
-                  </Button>
-                )}
-              </div>
+              </button>
             )}
 
             <AIInputSelector
@@ -1205,14 +1559,13 @@ export function DeveloperWorkspace({
               onSubmit={() => handleSendPrompt()}
               onStop={handleCancel}
               isStreaming={isStreaming}
-              disabled={!serverReady}
-              placeholder={
-                serverReady
-                  ? "Ask OpenCode to inspect, edit, or run tests... (Type / for commands)"
-                  : "Start OpenCode server to begin..."
-              }
+              disabled={false}
+              placeholder="Ask OpenCode to inspect, edit, or debug..."
               accent="developer"
-              models={DEVELOPER_MODELS}
+              obsidianSurface
+              models={availableModels}
+              onRefreshModels={syncOpenCodeModels}
+              isRefreshingModels={isRefreshingModels}
               selectedModel={modelSelection}
               onModelChange={(sel) => {
                 setInternalModel(sel);

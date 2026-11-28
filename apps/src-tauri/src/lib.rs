@@ -27,6 +27,9 @@ pub fn run() {
             commands::ensure_opencode_started,
             commands::stop_opencode,
             commands::select_project_directory,
+            commands::list_opencode_models,
+            commands::list_ollama_installed_models,
+            commands::get_opencode_recent_logs,
             commands::list_developer_sessions,
             commands::create_developer_session,
             commands::get_developer_session,
@@ -38,12 +41,15 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app_handle, event| {
-            if let tauri::RunEvent::Exit = event {
-                // Shut down child processes started by LEVIATHAN
-                if let Some(state) = app_handle.try_state::<AppState>() {
-                    state.backend.shutdown();
-                    state.opencode.shutdown();
+            match event {
+                tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
+                    // Shut down child processes started by LEVIATHAN
+                    if let Some(state) = app_handle.try_state::<AppState>() {
+                        state.backend.shutdown();
+                        state.opencode.shutdown();
+                    }
                 }
+                _ => {}
             }
         });
 }

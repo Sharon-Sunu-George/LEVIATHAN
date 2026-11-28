@@ -14,11 +14,111 @@ pub struct OpenCodeHealthStatus {
     pub error: Option<String>,
 }
 
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x00002000;
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *mut c_void, lp_name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            h_job: *mut c_void,
+            job_object_information_class: u32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    pub struct JobHandle(*mut c_void);
+    unsafe impl Send for JobHandle {}
+    unsafe impl Sync for JobHandle {}
+
+    impl Drop for JobHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    pub fn assign_child_to_kill_on_close_job(child: &Child) -> Option<JobHandle> {
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info: JobObjectExtendedLimitInformation = std::mem::zeroed();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                &info as *const _ as *const c_void,
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            );
+            if ok == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            let proc_handle = child.as_raw_handle() as *mut c_void;
+            if AssignProcessToJobObject(job, proc_handle) == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(JobHandle(job))
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct OpenCodeManager {
     child: Arc<Mutex<Option<Child>>>,
+    #[cfg(windows)]
+    job_handle: Arc<Mutex<Option<win_job::JobHandle>>>,
     server_password: Arc<Mutex<Option<String>>>,
     recent_logs: Arc<Mutex<Vec<String>>>,
+    last_error: Arc<Mutex<Option<String>>>,
     pub hostname: String,
     pub port: u16,
 }
@@ -27,8 +127,11 @@ impl Default for OpenCodeManager {
     fn default() -> Self {
         Self {
             child: Arc::new(Mutex::new(None)),
+            #[cfg(windows)]
+            job_handle: Arc::new(Mutex::new(None)),
             server_password: Arc::new(Mutex::new(None)),
             recent_logs: Arc::new(Mutex::new(Vec::new())),
+            last_error: Arc::new(Mutex::new(None)),
             hostname: "127.0.0.1".to_string(),
             port: 4096,
         }
@@ -41,14 +144,97 @@ impl OpenCodeManager {
         Self::default()
     }
 
+    /// Build an enriched PATH containing user-level OpenCode and npm bin directories
+    pub fn build_enriched_path() -> String {
+        let current_path = std::env::var("PATH").unwrap_or_default();
+        let mut extra_dirs: Vec<String> = Vec::new();
+
+        if let Ok(profile) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+            let opencode_bin = Path::new(&profile).join(".opencode").join("bin");
+            if let Some(s) = opencode_bin.to_str() {
+                extra_dirs.push(s.to_string());
+            }
+        }
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let npm_bin = Path::new(&appdata).join("npm");
+            if let Some(s) = npm_bin.to_str() {
+                extra_dirs.push(s.to_string());
+            }
+        }
+
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let mut parts: Vec<String> = Vec::new();
+        for dir in extra_dirs {
+            if !dir.is_empty() && !current_path.to_lowercase().contains(&dir.to_lowercase()) {
+                parts.push(dir);
+            }
+        }
+        if !current_path.is_empty() {
+            parts.push(current_path);
+        }
+        parts.join(sep)
+    }
+
+    /// Check if an external/unauthenticated OpenCode server is responding on this port
+    async fn is_unauthenticated_healthy(&self) -> bool {
+        let client = match reqwest::Client::builder()
+            .timeout(Duration::from_millis(1500))
+            .build()
+        {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+
+        for endpoint in ["/global/health", "/session", "/path"] {
+            let url = format!("http://{}:{}{}", self.hostname, self.port, endpoint);
+            if let Ok(res) = client.get(&url).send().await {
+                if res.status().is_success() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Reclaim port on Windows by killing any stale PID listening on self.port
+    #[cfg(windows)]
+    fn reclaim_stale_port_process(&self) {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        if let Ok(output) = Command::new("netstat")
+            .args(["-ano"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let text = String::from_utf8_lossy(&output.stdout);
+            let port_needle = format!(":{}", self.port);
+            let mut killed_pids = std::collections::HashSet::new();
+            for line in text.lines() {
+                if line.contains(&port_needle) && line.contains("LISTENING") {
+                    if let Some(pid_str) = line.split_whitespace().last() {
+                        if let Ok(pid) = pid_str.parse::<u32>() {
+                            if pid > 0 && killed_pids.insert(pid) {
+                                let _ = Command::new("taskkill")
+                                    .args(["/F", "/T", "/PID", &pid.to_string()])
+                                    .creation_flags(CREATE_NO_WINDOW)
+                                    .output();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Check if OpenCode server is responding to authenticated health check
     pub async fn is_healthy(&self) -> bool {
         let password = {
             let guard = self.server_password.lock().unwrap();
-            match guard.clone() {
-                Some(p) => p,
-                None => return false,
-            }
+            guard.clone()
+        };
+
+        let Some(password) = password else {
+            return self.is_unauthenticated_healthy().await;
         };
 
         let client = match reqwest::Client::builder()
@@ -59,18 +245,21 @@ impl OpenCodeManager {
             Err(_) => return false,
         };
 
-        let url = format!("http://{}:{}/path", self.hostname, self.port);
-        let resp = client
-            .get(&url)
-            .basic_auth("opencode", Some(&password))
-            .send()
-            .await;
-
-        if let Ok(res) = resp {
-            res.status().is_success()
-        } else {
-            false
+        for endpoint in ["/global/health", "/session", "/path"] {
+            let url = format!("http://{}:{}{}", self.hostname, self.port, endpoint);
+            if let Ok(res) = client
+                .get(&url)
+                .basic_auth("opencode", Some(&password))
+                .send()
+                .await
+            {
+                if res.status().is_success() {
+                    return true;
+                }
+            }
         }
+
+        false
     }
 
     /// Check whether the managed child process is currently alive
@@ -92,56 +281,90 @@ impl OpenCodeManager {
     }
 
     /// Locate the opencode executable on the local system
+    #[allow(dead_code)]
     pub fn locate_opencode_binary() -> Result<PathBuf, String> {
-        // 1. Direct path in %APPDATA%\npm\node_modules\opencode-ai\bin\opencode.exe
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            let direct_exe = Path::new(&appdata)
-                .join("npm")
-                .join("node_modules")
-                .join("opencode-ai")
-                .join("bin")
-                .join("opencode.exe");
-            if direct_exe.exists() {
-                return Ok(direct_exe);
-            }
+        let enriched_path = Self::build_enriched_path();
 
-            let cmd_path = Path::new(&appdata).join("npm").join("opencode.cmd");
-            if cmd_path.exists() {
-                return Ok(cmd_path);
-            }
-        }
-
-        // 2. Check LOCALAPPDATA
-        if let Ok(local_appdata) = std::env::var("LOCALAPPDATA") {
-            let local_exe = Path::new(&local_appdata)
-                .join("npm")
-                .join("node_modules")
-                .join("opencode-ai")
-                .join("bin")
-                .join("opencode.exe");
-            if local_exe.exists() {
-                return Ok(local_exe);
-            }
-        }
-
-        // 3. Fallback: query PATH using `where opencode` on Windows
+        // 1. Query PATH using `cmd.exe /c where opencode` on Windows
         #[cfg(windows)]
         {
-            if let Ok(output) = Command::new("where.exe").arg("opencode").output() {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            if let Ok(output) = Command::new("cmd.exe")
+                .args(["/c", "where", "opencode"])
+                .env("PATH", &enriched_path)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
                 if output.status.success() {
                     let text = String::from_utf8_lossy(&output.stdout);
-                    for line in text.lines() {
-                        let trimmed = line.trim();
-                        if !trimmed.is_empty() && Path::new(trimmed).exists() {
-                            return Ok(PathBuf::from(trimmed));
-                        }
+                    // Prefer .exe or .cmd over extensionless POSIX shim
+                    let lines: Vec<&str> = text
+                        .lines()
+                        .map(|l| l.trim())
+                        .filter(|l| !l.is_empty() && Path::new(l).exists())
+                        .collect();
+                    if let Some(preferred) = lines
+                        .iter()
+                        .find(|l| l.ends_with(".exe") || l.ends_with(".cmd"))
+                    {
+                        return Ok(PathBuf::from(preferred));
+                    }
+                    if let Some(first) = lines.first() {
+                        return Ok(PathBuf::from(first));
                     }
                 }
             }
         }
 
-        // 4. Fallback to bare "opencode"
-        Ok(PathBuf::from("opencode"))
+        // 2. Check common user-level install locations on Windows
+        if let Ok(profile) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+            for candidate in [
+                Path::new(&profile).join(".opencode").join("bin").join("opencode.exe"),
+                Path::new(&profile).join(".bun").join("bin").join("opencode.exe"),
+            ] {
+                if candidate.exists() {
+                    return Ok(candidate);
+                }
+            }
+        }
+
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            for candidate in [
+                Path::new(&appdata).join("npm").join("opencode.cmd"),
+                Path::new(&appdata)
+                    .join("npm")
+                    .join("node_modules")
+                    .join("opencode-ai")
+                    .join("bin")
+                    .join("opencode.exe"),
+            ] {
+                if candidate.exists() {
+                    return Ok(candidate);
+                }
+            }
+        }
+
+        if let Ok(local_appdata) = std::env::var("LOCALAPPDATA") {
+            for candidate in [
+                Path::new(&local_appdata)
+                    .join("Programs")
+                    .join("opencode")
+                    .join("opencode.exe"),
+                Path::new(&local_appdata)
+                    .join("npm")
+                    .join("node_modules")
+                    .join("opencode-ai")
+                    .join("bin")
+                    .join("opencode.exe"),
+            ] {
+                if candidate.exists() {
+                    return Ok(candidate);
+                }
+            }
+        }
+
+        Err("opencode not found in PATH or standard install directories (%USERPROFILE%\\.opencode\\bin, %USERPROFILE%\\.bun\\bin, %APPDATA%\\npm, %LOCALAPPDATA%\\Programs\\opencode)".to_string())
     }
 
     /// Generate an unguessable 32-character random hex token for server authentication
@@ -166,8 +389,128 @@ impl OpenCodeManager {
         hex
     }
 
+    fn set_last_error(&self, err: Option<String>) {
+        let mut guard = self.last_error.lock().unwrap();
+        *guard = err;
+    }
+
+    fn spawn_opencode_command(
+        &self,
+        exe_path: &Path,
+        work_dir: &Path,
+        enriched_path: &str,
+        password: &str,
+        with_port_flags: bool,
+    ) -> Result<Child, String> {
+        #[cfg(windows)]
+        let mut cmd = {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            let exe_str = exe_path.to_string_lossy();
+            let mut c = Command::new("cmd.exe");
+            c.arg("/c").arg(exe_str.as_ref()).arg("serve");
+            if with_port_flags {
+                c.arg("--port")
+                    .arg(self.port.to_string())
+                    .arg("--hostname")
+                    .arg(&self.hostname);
+            }
+            c.creation_flags(CREATE_NO_WINDOW);
+            c
+        };
+
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = Command::new(exe_path);
+            c.arg("serve");
+            if with_port_flags {
+                c.arg("--port")
+                    .arg(self.port.to_string())
+                    .arg("--hostname")
+                    .arg(&self.hostname);
+            }
+            c
+        };
+
+        cmd.current_dir(work_dir)
+            .env("PATH", enriched_path)
+            .env("OPENCODE_SERVER_PASSWORD", password)
+            .env("OPENCODE_SERVER_USERNAME", "opencode")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        cmd.spawn().map_err(|e| {
+            format!(
+                "Failed to spawn OpenCode ('{}') in '{}': {}",
+                exe_path.display(),
+                work_dir.display(),
+                e
+            )
+        })
+    }
+
+    fn attach_log_pipes(&self, child: &mut Child) {
+        let log_file_path = std::env::temp_dir().join("opencode-server.log");
+        let _ = std::fs::write(&log_file_path, "");
+
+        let stderr = child.stderr.take();
+        let logs_arc = self.recent_logs.clone();
+        let log_path_err = log_file_path.clone();
+        if let Some(err_pipe) = stderr {
+            std::thread::spawn(move || {
+                use std::io::Write;
+                let reader = BufReader::new(err_pipe);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&log_path_err)
+                    {
+                        let _ = writeln!(f, "[stderr] {}", line);
+                    }
+                    let mut buffer = logs_arc.lock().unwrap();
+                    if buffer.len() > 50 {
+                        buffer.remove(0);
+                    }
+                    buffer.push(line);
+                }
+            });
+        }
+
+        let stdout = child.stdout.take();
+        let logs_arc_stdout = self.recent_logs.clone();
+        let log_path_out = log_file_path;
+        if let Some(out_pipe) = stdout {
+            std::thread::spawn(move || {
+                use std::io::Write;
+                let reader = BufReader::new(out_pipe);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&log_path_out)
+                    {
+                        let _ = writeln!(f, "[stdout] {}", line);
+                    }
+                    let mut buffer = logs_arc_stdout.lock().unwrap();
+                    if buffer.len() > 50 {
+                        buffer.remove(0);
+                    }
+                    buffer.push(line);
+                }
+            });
+        }
+    }
+
     /// Start the OpenCode server child process if not already running
     pub async fn ensure_started(&self) -> Result<(), String> {
+        self.ensure_started_in(None).await
+    }
+
+    /// Start the OpenCode server child process in an optional workspace directory
+    pub async fn ensure_started_in(&self, workspace_dir: Option<&str>) -> Result<(), String> {
+        self.set_last_error(None);
+
         // 1. If already responding to authenticated check, reuse existing instance
         if self.is_healthy().await {
             return Ok(());
@@ -178,11 +521,8 @@ impl OpenCodeManager {
             let mut guard = self.child.lock().unwrap();
             if let Some(child) = guard.as_mut() {
                 match child.try_wait() {
-                    Ok(None) => {
-                        // Process is still running but not healthy yet, wait briefly
-                    }
+                    Ok(None) => {}
                     Ok(Some(exit)) => {
-                        // Previous child died unexpectedly
                         *guard = None;
                         let last_logs = self.recent_logs.lock().unwrap().join("\n");
                         eprintln!(
@@ -198,8 +538,14 @@ impl OpenCodeManager {
             }
         }
 
-        // 3. Locate the OpenCode executable
-        let exe_path = Self::locate_opencode_binary()?;
+        // 3. Resolve exact OpenCode executable path
+        let exe_path = match Self::locate_opencode_binary() {
+            Ok(p) => p,
+            Err(e) => {
+                self.set_last_error(Some(e.clone()));
+                return Err(e);
+            }
+        };
 
         // 4. Generate random per-launch authentication password
         let new_password = Self::generate_secure_token();
@@ -208,124 +554,148 @@ impl OpenCodeManager {
             *pw_guard = Some(new_password.clone());
         }
 
-        // Clear log buffer for fresh start
         {
             let mut logs = self.recent_logs.lock().unwrap();
             logs.clear();
         }
 
-        // Check if target port is already occupied by an orphaned or external process
+        // Check if target port is already occupied: adopt if healthy, otherwise reclaim stale PID
         if let Err(e) = std::net::TcpListener::bind((self.hostname.as_str(), self.port)) {
             if e.kind() == std::io::ErrorKind::AddrInUse {
-                return Err(format!(
-                    "Port {} is already in use by a background process. If a previous OpenCode process was left running, please terminate it.",
-                    self.port
-                ));
+                if self.is_unauthenticated_healthy().await {
+                    let mut pw_guard = self.server_password.lock().unwrap();
+                    *pw_guard = None;
+                    self.set_last_error(None);
+                    return Ok(());
+                }
+
+                #[cfg(windows)]
+                {
+                    self.reclaim_stale_port_process();
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
             }
         }
 
-        // 5. Construct child command: opencode serve --hostname 127.0.0.1 --port 4096
-        let mut cmd = Command::new(&exe_path);
-        cmd.arg("serve")
-            .arg("--hostname")
-            .arg(&self.hostname)
-            .arg("--port")
-            .arg(self.port.to_string())
-            .env("OPENCODE_SERVER_PASSWORD", &new_password)
-            .env("OPENCODE_SERVER_USERNAME", "opencode")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        // 5. Determine working directory (explicit workspace -> project root -> current dir)
+        let work_dir: PathBuf = workspace_dir
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .or_else(crate::token::find_project_root)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
 
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
+        let enriched_path = Self::build_enriched_path();
 
-        let mut child = cmd.spawn().map_err(|e| {
-            format!(
-                "Failed to spawn OpenCode process using '{}': {}. Ensure OpenCode is installed.",
-                exe_path.display(),
-                e
-            )
-        })?;
+        // 6. Spawn with --port/--hostname, with automatic fallback to bare `serve` if unrecognized flag
+        let mut with_port_flags = true;
+        let mut retried_bare_serve = false;
 
-        // 6. Spawn background log consumer for stderr to capture diagnostics without blocking
-        let stderr = child.stderr.take();
-        let logs_arc = self.recent_logs.clone();
-        if let Some(err_pipe) = stderr {
-            std::thread::spawn(move || {
-                let reader = BufReader::new(err_pipe);
-                for line in reader.lines().map_while(Result::ok) {
-                    let mut buffer = logs_arc.lock().unwrap();
-                    if buffer.len() > 50 {
-                        buffer.remove(0);
-                    }
-                    buffer.push(line);
+        'attempt: loop {
+            let mut child = match self.spawn_opencode_command(
+                &exe_path,
+                &work_dir,
+                &enriched_path,
+                &new_password,
+                with_port_flags,
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    self.set_last_error(Some(e.clone()));
+                    return Err(e);
                 }
-            });
-        }
+            };
 
-        // Also consume stdout if needed
-        let stdout = child.stdout.take();
-        let logs_arc_stdout = self.recent_logs.clone();
-        if let Some(out_pipe) = stdout {
-            std::thread::spawn(move || {
-                let reader = BufReader::new(out_pipe);
-                for line in reader.lines().map_while(Result::ok) {
-                    let mut buffer = logs_arc_stdout.lock().unwrap();
-                    if buffer.len() > 50 {
-                        buffer.remove(0);
-                    }
-                    buffer.push(line);
-                }
-            });
-        }
+            self.attach_log_pipes(&mut child);
 
-        // Store child handle
-        {
-            let mut guard = self.child.lock().unwrap();
-            *guard = Some(child);
-        }
+            #[cfg(windows)]
+            {
+                let job = win_job::assign_child_to_kill_on_close_job(&child);
+                let mut jg = self.job_handle.lock().unwrap();
+                *jg = job;
+            }
 
-        // 7. Wait for readiness with bounded timeout (15 seconds, 38 attempts x 400ms)
-        let start = Instant::now();
-        let timeout = Duration::from_secs(15);
-
-        while start.elapsed() < timeout {
-            // Check if child exited early with an error
             {
                 let mut guard = self.child.lock().unwrap();
-                if let Some(c) = guard.as_mut() {
-                    if let Ok(Some(exit_status)) = c.try_wait() {
-                        let err_logs = self.recent_logs.lock().unwrap().join(" ");
-                        *guard = None;
-                        return Err(format!(
-                            "OpenCode server terminated immediately on startup (code: {:?}). Diagnostics: {}",
-                            exit_status.code(),
-                            if err_logs.is_empty() { "No stderr captured".to_string() } else { err_logs }
-                        ));
+                *guard = Some(child);
+            }
+
+            // 7. Wait for readiness with bounded timeout (8 seconds, polling every 400ms)
+            let start = Instant::now();
+            let timeout = Duration::from_secs(8);
+
+            while start.elapsed() < timeout {
+                let exited = {
+                    let mut guard = self.child.lock().unwrap();
+                    if let Some(c) = guard.as_mut() {
+                        match c.try_wait() {
+                            Ok(Some(status)) => {
+                                *guard = None;
+                                Some(status.code())
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
                     }
+                };
+
+                if let Some(code) = exited {
+                    // Give log threads a brief moment to flush stderr
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    let err_logs = self.recent_logs.lock().unwrap().join(" | ");
+                    let lower = err_logs.to_lowercase();
+                    if with_port_flags
+                        && !retried_bare_serve
+                        && (lower.contains("unrecognized")
+                            || lower.contains("unknown option")
+                            || lower.contains("unknown argument"))
+                    {
+                        retried_bare_serve = true;
+                        with_port_flags = false;
+                        self.recent_logs.lock().unwrap().clear();
+                        continue 'attempt;
+                    }
+
+                    let err_msg = format!(
+                        "OpenCode exited (code {:?}): {}",
+                        code,
+                        if err_logs.is_empty() {
+                            "No stderr captured".to_string()
+                        } else {
+                            err_logs
+                        }
+                    );
+                    self.set_last_error(Some(err_msg.clone()));
+                    return Err(err_msg);
                 }
+
+                if self.is_healthy().await {
+                    self.set_last_error(None);
+                    return Ok(());
+                }
+
+                tokio::time::sleep(Duration::from_millis(400)).await;
             }
 
-            if self.is_healthy().await {
-                return Ok(());
-            }
-
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            break;
         }
 
-        // If timed out, terminate child to avoid lingering dead processes
+        // If timed out, capture logs before shutting down
+        let timeout_logs = self.recent_logs.lock().unwrap().join(" | ");
         self.shutdown();
-        let timeout_logs = self.recent_logs.lock().unwrap().join(" ");
-        Err(format!(
-            "OpenCode server failed to become ready at http://{}:{} within 15 seconds. Diagnostics: {}",
+        let err_msg = format!(
+            "OpenCode failed to respond on {}:{} within 8s. {}",
             self.hostname,
             self.port,
-            if timeout_logs.is_empty() { "Check port 4096 conflicts".to_string() } else { timeout_logs }
-        ))
+            if timeout_logs.is_empty() {
+                "No stderr captured (check opencode-server.log in temp)".to_string()
+            } else {
+                timeout_logs
+            }
+        );
+        self.set_last_error(Some(err_msg.clone()));
+        Err(err_msg)
     }
 
     /// Retrieve the current authentication password (kept exclusively inside native memory)
@@ -347,11 +717,35 @@ impl OpenCodeManager {
     pub fn shutdown(&self) {
         let mut guard = self.child.lock().unwrap();
         if let Some(mut child) = guard.take() {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x08000000;
+                let _ = Command::new("taskkill")
+                    .args(["/F", "/T", "/PID", &child.id().to_string()])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+            }
             let _ = child.kill();
             let _ = child.wait();
         }
         let mut pw = self.server_password.lock().unwrap();
         *pw = None;
+    }
+
+    /// Retrieve recent OpenCode stdout/stderr log lines (from memory buffer or temp log file)
+    pub fn get_recent_logs(&self) -> Vec<String> {
+        let mem_logs = self.recent_logs.lock().unwrap().clone();
+        if !mem_logs.is_empty() {
+            return mem_logs;
+        }
+        let log_file_path = std::env::temp_dir().join("opencode-server.log");
+        if let Ok(content) = std::fs::read_to_string(&log_file_path) {
+            let lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
+            let start = lines.len().saturating_sub(20);
+            return lines[start..].to_vec();
+        }
+        Vec::new()
     }
 
     /// Get current health status report
@@ -360,11 +754,16 @@ impl OpenCodeManager {
         let healthy = self.is_healthy().await;
 
         let err = if !alive && !healthy {
-            let logs = self.recent_logs.lock().unwrap();
-            if !logs.is_empty() {
-                Some(logs.last().cloned().unwrap_or_default())
+            let last_err = self.last_error.lock().unwrap().clone();
+            if last_err.is_some() {
+                last_err
             } else {
-                None
+                let logs = self.recent_logs.lock().unwrap();
+                if !logs.is_empty() {
+                    Some(logs.last().cloned().unwrap_or_default())
+                } else {
+                    None
+                }
             }
         } else {
             None
