@@ -17,9 +17,11 @@ import { CommandPalette } from "@/components/kokonutui/command-palette";
 import { type IslandTask } from "@/components/kokonutui/status-island";
 import {
   checkBrainHealth,
+  checkHermesHealth,
   checkOpenCodeHealth,
   ensureOpenCodeStarted,
   type HealthStatus,
+  type HermesHealthStatus,
   type OpenCodeHealthStatus,
 } from "@/lib/chatApi";
 
@@ -40,6 +42,9 @@ export function App() {
   const [brainHealth, setBrainHealth] = useState<HealthStatus | null>(null);
   const [openCodeHealth, setOpenCodeHealth] =
     useState<OpenCodeHealthStatus | null>(null);
+  const [hermesHealth, setHermesHealth] = useState<HermesHealthStatus | null>(
+    null
+  );
   const [personalBusy, setPersonalBusy] = useState(false);
   const [developerBusy, setDeveloperBusy] = useState(false);
   const [ideTelemetry, setIdeTelemetry] = useState<IdeTelemetry | undefined>(
@@ -117,12 +122,14 @@ export function App() {
   }, [activeTab]);
 
   const refreshAllHealth = useCallback(async () => {
-    const [b, oc] = await Promise.allSettled([
+    const [b, oc, hm] = await Promise.allSettled([
       checkBrainHealth(),
       checkOpenCodeHealth(),
+      checkHermesHealth(),
     ]);
     if (b.status === "fulfilled") setBrainHealth(b.value);
     if (oc.status === "fulfilled") setOpenCodeHealth(oc.value);
+    if (hm.status === "fulfilled") setHermesHealth(hm.value);
   }, []);
 
   // Auto-boot OpenCode in the background on app mount + 5s health poll
@@ -149,6 +156,25 @@ export function App() {
         // ignore transient poll error
       }
     }, 5000);
+    return () => {
+      mounted = false;
+      clearInterval(timer);
+    };
+  }, []);
+
+  // Non-blocking Hermes Gateway health probe (optional; never affects Home/OpenCode)
+  useEffect(() => {
+    let mounted = true;
+    async function probeHermes() {
+      try {
+        const status = await checkHermesHealth();
+        if (mounted) setHermesHealth(status);
+      } catch {
+        // Hermes is optional
+      }
+    }
+    probeHermes();
+    const timer = setInterval(probeHermes, 10000);
     return () => {
       mounted = false;
       clearInterval(timer);
@@ -197,7 +223,7 @@ export function App() {
         personalBusy={personalBusy}
         developerBusy={developerBusy}
         islandTasks={islandTasks}
-        onDismissIslandTask={() => {}}
+        onDismissIslandTask={() => { }}
       />
 
       {/* Zones 2, 3, 4: Left Explorer + Center Stream + Right Context Inspector */}
@@ -263,6 +289,7 @@ export function App() {
         activeMode={activeTab}
         brainHealth={brainHealth}
         openCodeHealth={openCodeHealth}
+        hermesHealth={hermesHealth}
         onOpenSettings={() => setSettingsOpen(true)}
         ideTelemetry={ideTelemetry}
       />
@@ -313,6 +340,7 @@ export function App() {
         onToggleTheme={() => setIsDark((d) => !d)}
         brainHealth={brainHealth}
         openCodeHealth={openCodeHealth}
+        hermesHealth={hermesHealth}
         onRefreshHealth={refreshAllHealth}
       />
     </div>

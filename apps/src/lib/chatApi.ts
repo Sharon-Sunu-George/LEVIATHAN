@@ -420,3 +420,68 @@ export async function killTerminalSession(sessionId: string): Promise<void> {
   });
 }
 
+// -------------------------------------------------------------
+// Hermes Gateway Phase 1 Bridge (Health, Models, Optional Start)
+// -------------------------------------------------------------
+
+export interface HermesHealthStatus {
+  available: boolean;
+  configured: boolean;
+  reachable: boolean;
+  authenticated: boolean;
+  hostname: string;
+  port: number;
+  version?: string | null;
+  gateway_state?: string | null;
+  readiness_status?: string | null;
+  active_runs: number;
+  active_agents: number;
+  capabilities: Record<string, unknown>;
+  error_code?: string | null;
+  error?: string | null;
+}
+
+export interface HermesModelItem {
+  id: string;
+  provider: string;
+  label: string;
+  is_local: boolean;
+  cost_tier: "local" | "cloud_unverified_free" | "cloud_metered" | "unknown" | string;
+  supports_tools?: boolean | null;
+  tool_calling_warning?: string | null;
+  verified_reachable?: boolean | null;
+}
+
+export interface HermesProviderItem {
+  id: string;
+  name: string;
+  configured: boolean;
+  is_current: boolean;
+  models: HermesModelItem[];
+}
+
+export interface HermesModelsResponse {
+  default_provider?: string | null;
+  default_model?: string | null;
+  verified: boolean;
+  providers: HermesProviderItem[];
+}
+
+export async function checkHermesHealth(): Promise<HermesHealthStatus> {
+  return await invoke<HermesHealthStatus>("check_hermes_health");
+}
+
+export async function listHermesModels(
+  refresh: boolean = false,
+  verify: boolean = false
+): Promise<HermesModelsResponse> {
+  return await invoke<HermesModelsResponse>("list_hermes_models", {
+    refresh,
+    verify,
+  });
+}
+
+export async function startHermesGateway(): Promise<HermesHealthStatus> {
+  return await invoke<HermesHealthStatus>("start_hermes_gateway");
+}
+

@@ -1,6 +1,6 @@
 import { PanelBottom } from "lucide-react";
 import { cn } from "@/lib/utils";
-import type { HealthStatus, OpenCodeHealthStatus } from "@/lib/chatApi";
+import type { HealthStatus, HermesHealthStatus, OpenCodeHealthStatus } from "@/lib/chatApi";
 import type { AssistantMode } from "@/components/kokonutui/split-nav";
 
 export interface IdeTelemetry {
@@ -15,6 +15,7 @@ interface StatusBarProps {
   activeMode: AssistantMode;
   brainHealth: HealthStatus | null;
   openCodeHealth: OpenCodeHealthStatus | null;
+  hermesHealth?: HermesHealthStatus | null;
   onOpenSettings: () => void;
   ideTelemetry?: IdeTelemetry;
 }
@@ -23,11 +24,13 @@ export function StatusBar({
   activeMode,
   brainHealth,
   openCodeHealth,
+  hermesHealth,
   onOpenSettings,
   ideTelemetry,
 }: StatusBarProps) {
   const brainOk = brainHealth?.healthy === true;
   const openCodeOk = openCodeHealth?.healthy === true;
+  const hermesOk = hermesHealth?.available === true;
   const isDev = activeMode === "developer";
 
   return (
@@ -61,6 +64,25 @@ export function StatusBar({
             )}
           />
           <span>OpenCode :4096</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenSettings}
+          className="inline-flex items-center gap-1.5 transition-colors hover:text-foreground cursor-pointer"
+          title={
+            hermesOk
+              ? `Hermes Gateway connected (${hermesHealth?.version || "ready"})`
+              : hermesHealth?.error || "Hermes Gateway offline (optional)"
+          }
+        >
+          <span
+            className={cn(
+              "h-1.5 w-1.5 rounded-full",
+              hermesOk ? "bg-violet-400" : "bg-zinc-500"
+            )}
+          />
+          <span>Hermes :8642</span>
         </button>
 
         {isDev && ideTelemetry?.activeWorkspaceName && (

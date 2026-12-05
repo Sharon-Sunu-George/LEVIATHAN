@@ -764,3 +764,162 @@ pub fn get_opencode_recent_logs(state: State<'_, AppState>) -> Vec<String> {
     state.opencode.get_recent_logs()
 }
 
+// -------------------------------------------------------------
+// Hermes Gateway Phase 1 Bridge (Health, Models, Optional Start)
+// -------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HermesHealthStatus {
+    pub available: bool,
+    pub configured: bool,
+    pub reachable: bool,
+    pub authenticated: bool,
+    pub hostname: String,
+    pub port: u16,
+    pub version: Option<String>,
+    pub gateway_state: Option<String>,
+    pub readiness_status: Option<String>,
+    pub active_runs: i64,
+    pub active_agents: i64,
+    pub capabilities: serde_json::Value,
+    pub error_code: Option<String>,
+    pub error: Option<String>,
+}
+
+impl HermesHealthStatus {
+    fn offline(error_code: &str, error: String) -> Self {
+        Self {
+            available: false,
+            configured: false,
+            reachable: false,
+            authenticated: false,
+            hostname: "127.0.0.1".to_string(),
+            port: 8642,
+            version: None,
+            gateway_state: None,
+            readiness_status: None,
+            active_runs: 0,
+            active_agents: 0,
+            capabilities: serde_json::json!({}),
+            error_code: Some(error_code.to_string()),
+            error: Some(error),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HermesModelItem {
+    pub id: String,
+    pub provider: String,
+    pub label: String,
+    pub is_local: bool,
+    pub cost_tier: String,
+    pub supports_tools: Option<bool>,
+    pub tool_calling_warning: Option<String>,
+    pub verified_reachable: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HermesProviderItem {
+    pub id: String,
+    pub name: String,
+    pub configured: bool,
+    pub is_current: bool,
+    pub models: Vec<HermesModelItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HermesModelsResponse {
+    pub default_provider: Option<String>,
+    pub default_model: Option<String>,
+    pub verified: bool,
+    pub providers: Vec<HermesProviderItem>,
+}
+
+/// Probe Hermes Gateway health via FastAPI Brain (:8000/hermes/health). Never fails Home or OpenCode.
+#[tauri::command]
+pub async fn check_hermes_health(state: State<'_, AppState>) -> Result<HermesHealthStatus, String> {
+    let token = match get_auth_token(&state).await {
+        Ok(t) => t,
+        Err(e) => return Ok(HermesHealthStatus::offline("brain_offline", e)),
+    };
+
+    let client = reqwest::Client::new();
+    match client
+        .get("http://127.0.0.1:8000/hermes/health")
+        .header("Authorization", format!("Bearer {}", token))
+        .send()
+        .await
+    {
+        Ok(res) if res.status().is_success() => res
+            .json::<HermesHealthStatus>()
+            .await
+            .or_else(|e| Ok(HermesHealthStatus::offline("parse_error", e.to_string()))),
+        Ok(res) => Ok(HermesHealthStatus::offline(
+            "brain_error",
+            format!("Brain /hermes/health returned HTTP {}", res.status()),
+        )),
+        Err(e) => Ok(HermesHealthStatus::offline(
+            "brain_unreachable",
+            format!("Failed to reach Brain /hermes/health: {}", e),
+        )),
+    }
+}
+
+/// Query Hermes configured providers/models via FastAPI Brain (:8000/hermes/models).
+#[tauri::command]
+pub async fn list_hermes_models(
+    refresh: Option<bool>,
+    verify: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<HermesModelsResponse, String> {
+    let token = get_auth_token(&state).await?;
+    let client = reqwest::Client::new();
+    let url = format!(
+        "http://127.0.0.1:8000/hermes/models?refresh={}&verify={}",
+        refresh.unwrap_or(false),
+        verify.unwrap_or(false)
+    );
+
+    let resp = client
+        .get(&url)
+        .header("Authorization", format!("Bearer {}", token))
+        .send()
+        .await
+        .map_err(|e| format!("Failed to reach Brain /hermes/models: {}", e))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let err_body = resp.text().await.unwrap_or_default();
+        return Err(format!("Hermes models error (HTTP {}): {}", status, err_body));
+    }
+
+    resp.json::<HermesModelsResponse>()
+        .await
+        .map_err(|e| format!("Failed to parse Hermes models response: {}", e))
+}
+
+/// Optionally start Hermes Gateway via FastAPI Brain (:8000/hermes/gateway/start).
+#[tauri::command]
+pub async fn start_hermes_gateway(state: State<'_, AppState>) -> Result<HermesHealthStatus, String> {
+    let token = get_auth_token(&state).await?;
+    let client = reqwest::Client::new();
+
+    let resp = client
+        .post("http://127.0.0.1:8000/hermes/gateway/start")
+        .header("Authorization", format!("Bearer {}", token))
+        .send()
+        .await
+        .map_err(|e| format!("Failed to reach Brain /hermes/gateway/start: {}", e))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let err_body = resp.text().await.unwrap_or_default();
+        return Err(format!("Hermes start error (HTTP {}): {}", status, err_body));
+    }
+
+    resp.json::<HermesHealthStatus>()
+        .await
+        .map_err(|e| format!("Failed to parse Hermes start response: {}", e))
+}
+

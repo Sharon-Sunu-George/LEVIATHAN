@@ -20,7 +20,9 @@ import { Separator } from "@/components/ui/separator";
 import {
   ensureOpenCodeStarted,
   stopOpenCode,
+  startHermesGateway,
   type HealthStatus,
+  type HermesHealthStatus,
   type OpenCodeHealthStatus,
 } from "@/lib/chatApi";
 
@@ -31,6 +33,7 @@ interface SettingsDrawerProps {
   onToggleTheme: () => void;
   brainHealth: HealthStatus | null;
   openCodeHealth: OpenCodeHealthStatus | null;
+  hermesHealth?: HermesHealthStatus | null;
   onRefreshHealth: () => Promise<void>;
 }
 
@@ -41,9 +44,11 @@ export function SettingsDrawer({
   onToggleTheme,
   brainHealth,
   openCodeHealth,
+  hermesHealth,
   onRefreshHealth,
 }: SettingsDrawerProps) {
   const [busyOpenCode, setBusyOpenCode] = useState(false);
+  const [busyHermes, setBusyHermes] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
 
   const handleRefresh = async () => {
@@ -72,6 +77,16 @@ export function SettingsDrawer({
       await onRefreshHealth();
     } finally {
       setBusyOpenCode(false);
+    }
+  };
+
+  const handleStartHermes = async () => {
+    setBusyHermes(true);
+    try {
+      await startHermesGateway();
+      await onRefreshHealth();
+    } finally {
+      setBusyHermes(false);
     }
   };
 
@@ -199,6 +214,46 @@ export function SettingsDrawer({
                   <Play className="h-2.5 w-2.5" />
                   <span>Start</span>
                 </Button>
+              )}
+            </div>
+          </div>
+
+          {/* Hermes :8642 */}
+          <div className="flex items-center justify-between rounded-lg border border-border bg-background/60 px-3 py-2">
+            <div className="min-w-0 pr-2">
+              <div className="flex items-center gap-2 text-xs font-medium">
+                <span>Hermes Gateway</span>
+                <span className="font-mono text-[10px] text-muted-foreground">
+                  {hermesHealth?.hostname || "127.0.0.1"}:{hermesHealth?.port || 8642}
+                </span>
+              </div>
+              <div className="truncate text-[11px] text-muted-foreground">
+                {hermesHealth?.available
+                  ? `Connected • v${hermesHealth.version || "0.23.3"}`
+                  : hermesHealth?.error || "Offline (optional)"}
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {hermesHealth?.available ? (
+                <Badge variant="emerald">Online</Badge>
+              ) : (
+                <>
+                  <Badge variant="amber">
+                    {hermesHealth?.configured === false ? "Unconfigured" : "Offline"}
+                  </Badge>
+                  {hermesHealth?.configured && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={handleStartHermes}
+                      disabled={busyHermes}
+                      className="h-6 px-2 text-[11px]"
+                    >
+                      <Play className="h-2.5 w-2.5" />
+                      <span>Start</span>
+                    </Button>
+                  )}
+                </>
               )}
             </div>
           </div>
