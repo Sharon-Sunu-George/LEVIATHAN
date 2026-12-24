@@ -5,6 +5,7 @@ import {
   ArrowUp,
   AtSign,
   Bug,
+  ChevronDown,
   Files,
   FolderGit2,
   GitBranch,
@@ -17,7 +18,6 @@ import {
   RefreshCw,
   Search,
   Square,
-  Terminal,
   X,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -39,6 +39,8 @@ import AIToolCalls, { type ToolCallItem, type ToolCallState } from "@/components
 import AICodeRun from "@/components/kokonutui/ai-code-run";
 import AIDiffReview, { type FileChange } from "@/components/kokonutui/ai-diff-review";
 import AIToolApproval from "@/components/kokonutui/ai-tool-approval";
+import { LeviCompanion } from "@/components/personal/LeviCompanion";
+import type { LeviState } from "@/components/personal/LeviCompanion";
 import {
   type OpenCodeHealthStatus,
   type OpenCodeSession,
@@ -53,6 +55,7 @@ import {
   selectProjectDirectory,
   listOpenCodeModels,
   listOllamaInstalledModels,
+  listFreeLLMAPIModels,
   getOpenCodeRecentLogs,
   listDeveloperSessions,
   createDeveloperSession,
@@ -247,11 +250,12 @@ export function DeveloperWorkspace({
   // 4-Zone IDE Layout State
   const [activityView, setActivityView] = useState<ActivityView>("explorer");
   const [leftSidebarOpen, setLeftSidebarOpen] = useState(externalSidebarOpen);
-  const [leftSidebarWidth, setLeftSidebarWidth] = useState(240);
+  const [leftSidebarWidth, setLeftSidebarWidth] = useState(230);
   const [agentPanelOpen, setAgentPanelOpen] = useState(true);
-  const [agentPanelWidth, setAgentPanelWidth] = useState(380);
+  const [agentPanelWidth, setAgentPanelWidth] = useState(360);
   const [bottomPanelOpen, setBottomPanelOpen] = useState(false);
   const [refPickerOpen, setRefPickerOpen] = useState(false);
+  const [sessionMenuOpen, setSessionMenuOpen] = useState(false);
   const agentFileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Monaco Editor Tabs State
@@ -287,6 +291,7 @@ export function DeveloperWorkspace({
   const [messages, setMessages] = useState<OpenCodeMessage[]>([]);
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [inputPrompt, setInputPrompt] = useState("");
+  const [isComposerFocused, setIsComposerFocused] = useState(false);
   const [attachments, setAttachments] = useState<AttachedContextItem[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
   const [streamingStatus, setStreamingStatus] = useState<string | null>(null);
@@ -305,8 +310,10 @@ export function DeveloperWorkspace({
   const [availableModels, setAvailableModels] =
     useState<KokonutModelOption[]>(DEVELOPER_MODELS);
   const [isRefreshingModels, setIsRefreshingModels] = useState(false);
+  const hasLoadedFreeLlmRef = useRef(false);
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const feedRef = useRef<HTMLDivElement | null>(null);
   const skipNextSessionLoadRef = useRef(false);
   const lastEventAtRef = useRef<number>(0);
   const streamStartAtRef = useRef<number>(0);
@@ -420,23 +427,83 @@ export function DeveloperWorkspace({
   const syncOpenCodeModels = useCallback(async () => {
     setIsRefreshingModels(true);
     try {
-      const discovered = await listOpenCodeModels();
+      const [ocRes, freeRes] = await Promise.allSettled([
+        listOpenCodeModels(),
+        listFreeLLMAPIModels(false),
+      ]);
+      const discovered = ocRes.status === "fulfilled" ? ocRes.value : [];
+      const freeMeta = new Map<
+        string,
+        {
+          context_window?: number | null;
+          available: boolean;
+          unavailable_reason?: string | null;
+          execution_status?: string | null;
+          supports_tools: boolean;
+          supports_reasoning: boolean;
+          supports_stream: boolean;
+        }
+      >();
+      if (freeRes.status === "fulfilled" && freeRes.value?.available) {
+        hasLoadedFreeLlmRef.current = true;
+        console.info(
+          "[LEVIATHAN][IDE] FreeLLMAPI metadata loaded:",
+          freeRes.value.models.length,
+          "models"
+        );
+        for (const fm of freeRes.value.models) {
+          freeMeta.set(fm.id, {
+            context_window: fm.context_window,
+            available: fm.available,
+            unavailable_reason: fm.unavailable_reason,
+            execution_status: fm.execution_status,
+            supports_tools: fm.supports_tools,
+            supports_reasoning: fm.supports_reasoning,
+            supports_stream: fm.supports_stream,
+          });
+        }
+      }
+
       if (!discovered || discovered.length === 0) return;
       const merged: KokonutModelOption[] = [...DEVELOPER_MODELS];
       for (const m of discovered) {
         if (!merged.some((e) => e.id === m.id)) {
-          const badge = m.is_local
-            ? "Ollama · Local"
-            : m.provider_name.toLowerCase() === "opencode"
-              ? "OpenCode · Cloud"
-              : `OpenCode · Cloud (${m.provider_name})`;
+          const isFreeLlm = m.provider_id.toLowerCase() === "freellmapi";
+          const fm = isFreeLlm ? freeMeta.get(m.model_id) : undefined;
+          let badge: string;
+          let group: string;
+          let providerLabel: string;
+          if (m.is_local) {
+            badge = "Ollama · Local";
+            group = "Local Ollama Models";
+            providerLabel = "Ollama";
+          } else if (isFreeLlm) {
+            badge = "FreeLLMAPI";
+            group = "FreeLLMAPI";
+            providerLabel = "FreeLLMAPI";
+          } else {
+            badge =
+              m.provider_name.toLowerCase() === "opencode"
+                ? "OpenCode · Cloud"
+                : `OpenCode · Cloud (${m.provider_name})`;
+            group = "OpenCode Models";
+            providerLabel = "OpenCode";
+          }
           merged.push({
             id: m.id,
             name: m.name,
             description: badge,
-            group: m.is_local ? "Local Ollama Models" : "OpenCode Models",
+            group,
             providerID: m.provider_id,
+            providerLabel,
             modelID: m.model_id,
+            contextWindow: fm?.context_window,
+            available: fm?.available ?? true,
+            unavailableReason: fm?.unavailable_reason,
+            executionStatus: fm?.execution_status,
+            supportsTools: fm?.supports_tools,
+            supportsReasoning: fm?.supports_reasoning,
+            supportsStream: fm?.supports_stream,
             efforts: [
               { id: "low", label: "Fast", hint: "Direct tool calls." },
               { id: "medium", label: "Balanced", hint: "Default coding agent." },
@@ -447,8 +514,11 @@ export function DeveloperWorkspace({
         }
       }
       const localModels = merged.filter((m) => m.group === "Local Ollama Models");
-      const openCodeModels = merged.filter((m) => m.group !== "Local Ollama Models");
-      setAvailableModels([...localModels, ...openCodeModels]);
+      const freeLlmModels = merged.filter((m) => m.group === "FreeLLMAPI");
+      const openCodeModels = merged.filter(
+        (m) => m.group !== "Local Ollama Models" && m.group !== "FreeLLMAPI"
+      );
+      setAvailableModels([...localModels, ...freeLlmModels, ...openCodeModels]);
     } catch {
       // Keep default local models if discovery fails
     } finally {
@@ -460,10 +530,17 @@ export function DeveloperWorkspace({
     syncOpenCodeModels();
   }, [syncOpenCodeModels]);
 
+  // Re-sync once OpenCode finishes booting so FreeLLMAPI models appear without manual refresh
+  useEffect(() => {
+    if (health?.healthy && !hasLoadedFreeLlmRef.current) {
+      syncOpenCodeModels();
+    }
+  }, [health?.healthy, syncOpenCodeModels]);
+
   const scrollToBottom = useCallback((smooth = true) => {
-    messagesEndRef.current?.scrollIntoView({
-      behavior: smooth ? "smooth" : "auto",
-    });
+    const el = feedRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: smooth ? "smooth" : "auto" });
   }, []);
 
   // Open a file in the center Monaco Editor
@@ -1162,6 +1239,24 @@ export function DeveloperWorkspace({
     : null;
   const activeEditorTab = editorTabs.find((t) => t.path === activeTabPath) ?? null;
 
+  const stageActive = messages.length > 0 || isStreaming;
+  const stageState: LeviState = !isStreaming
+    ? "idle"
+    : pendingPermission
+      ? "thinking"
+      : streamingStatus?.startsWith("Running")
+        ? "executing"
+        : streamingStatus?.startsWith("Writing")
+          ? "talking"
+          : "thinking";
+  const stageCaption = !isStreaming
+    ? "Ready"
+    : stageState === "executing"
+      ? "Running tools..."
+      : stageState === "talking"
+        ? "Streaming reply..."
+        : "Thinking...";
+
   useEffect(() => {
     onTelemetryChange?.({
       activeWorkspaceName: folderBasename,
@@ -1180,13 +1275,13 @@ export function DeveloperWorkspace({
   ]);
 
   return (
-    <div className="flex h-full w-full flex-col overflow-hidden bg-[#111114] text-zinc-100">
+    <div className="flex h-full w-full flex-col overflow-hidden bg-[#0D0D10] text-zinc-100">
       {/* Main 4-Zone Workbench Row */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* Zone 1: Far-Left Activity Bar (42px) */}
         <nav
           aria-label="IDE Activity Bar"
-          className="flex w-[42px] shrink-0 flex-col items-center justify-between border-r border-white/[0.07] bg-[#0C0C0E] py-2"
+          className="flex w-[44px] shrink-0 flex-col items-center justify-between border-r border-white/[0.06] bg-[#0E0E12] py-2"
         >
           <div className="flex flex-col items-center gap-1">
             {(
@@ -1213,7 +1308,7 @@ export function DeveloperWorkspace({
                     }
                   }}
                   className={cn(
-                    "relative flex h-9 w-[42px] items-center justify-center transition-colors cursor-pointer",
+                    "relative flex h-9 w-[44px] items-center justify-center transition-colors cursor-pointer",
                     active
                       ? "text-white"
                       : "text-zinc-500 hover:text-zinc-200"
@@ -1234,7 +1329,7 @@ export function DeveloperWorkspace({
               title="Toggle OpenCode Agent Panel"
               onClick={() => setAgentPanelOpen((o) => !o)}
               className={cn(
-                "flex h-9 w-[42px] items-center justify-center transition-colors cursor-pointer",
+                "flex h-9 w-[44px] items-center justify-center transition-colors cursor-pointer",
                 agentPanelOpen
                   ? "text-emerald-400"
                   : "text-zinc-500 hover:text-zinc-200"
@@ -1302,42 +1397,66 @@ export function DeveloperWorkspace({
             />
             <section
               style={{ width: agentPanelWidth }}
-              className="flex shrink-0 flex-col border-l border-white/[0.07] bg-[#16161A]"
+               className="flex min-h-0 shrink-0 flex-col border-l border-white/[0.06] bg-[#111115]"
             >
               {/* Clean Agent Header (36px) */}
-              <div className="flex h-9 shrink-0 items-center justify-between border-b border-white/[0.07] px-3">
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <select
-                    aria-label="Active OpenCode Session"
-                    value={activeSessionId ?? ""}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      if (val) setActiveSessionId(val);
-                    }}
-                    className="max-w-[175px] truncate rounded bg-transparent px-1.5 py-1 text-[12px] font-medium text-zinc-200 outline-none hover:bg-white/[0.05] cursor-pointer"
-                  >
-                    <option value="" className="bg-[#16161A] text-zinc-300">
-                      New Mission
-                    </option>
-                    {sessions.map((s) => (
-                      <option
-                        key={s.id}
-                        value={s.id}
-                        className="bg-[#16161A] text-zinc-200"
-                      >
-                        {s.title || "Untitled Mission"}
-                      </option>
-                    ))}
-                  </select>
+              <div className="flex h-9 shrink-0 items-center justify-between border-b border-white/[0.06] px-2">
+                <div className="relative flex min-w-0 items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={handleNewSession}
-                    disabled={isStreaming}
-                    title="New Mission / Session"
-                    className="rounded p-1 text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100 disabled:opacity-40 cursor-pointer"
+                    onClick={() => setSessionMenuOpen((o) => !o)}
+                    className="inline-flex min-w-0 items-center gap-1 rounded-md px-1.5 py-1 text-[12px] font-medium text-zinc-100 hover:bg-white/[0.06] cursor-pointer"
                   >
-                    <Plus className="h-3.5 w-3.5" />
+                    <span className="max-w-[170px] truncate">
+                      {sessions.find((s) => s.id === activeSessionId)?.title ||
+                        "New Mission"}
+                    </span>
+                    <ChevronDown className="h-3 w-3 shrink-0 text-zinc-500" />
                   </button>
+
+                  {sessionMenuOpen && (
+                    <div className="absolute left-1 top-full z-40 mt-1 w-60 rounded-lg border border-white/[0.08] bg-[#18181F] p-1 shadow-xl">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSessionMenuOpen(false);
+                          handleNewSession();
+                        }}
+                        disabled={isStreaming}
+                        className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-[12px] text-emerald-400 hover:bg-white/[0.06] disabled:opacity-40 cursor-pointer"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        <span>New Mission</span>
+                      </button>
+                      {sessions.length > 0 && (
+                        <div className="my-1 h-px bg-white/[0.06]" />
+                      )}
+                      <div className="max-h-64 overflow-y-auto">
+                        {sessions.map((s) => (
+                          <button
+                            key={s.id}
+                            type="button"
+                            onClick={() => {
+                              setActiveSessionId(s.id);
+                              setAgentPanelOpen(true);
+                              setSessionMenuOpen(false);
+                            }}
+                            className={cn(
+                              "flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-[12px] cursor-pointer",
+                              s.id === activeSessionId
+                                ? "bg-white/[0.09] text-white"
+                                : "text-zinc-300 hover:bg-white/[0.06] hover:text-white"
+                            )}
+                          >
+                            <MessageSquare className="h-3.5 w-3.5 shrink-0 opacity-60" />
+                            <span className="truncate">
+                              {s.title || "Untitled Mission"}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-1">
@@ -1346,7 +1465,7 @@ export function DeveloperWorkspace({
                     onClick={serverReady ? handleStopServer : handleStartServer}
                     disabled={isStartingServer}
                     title={serverReady ? "Stop OpenCode :4096" : "Start OpenCode :4096"}
-                    className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.08] bg-[#111114] px-2 py-0.5 font-mono text-[10.5px] text-zinc-300 hover:border-white/[0.16] hover:text-white cursor-pointer"
+                    className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.08] bg-[#18181F] px-2 py-0.5 font-mono text-[10.5px] text-zinc-300 hover:border-white/[0.16] hover:text-white cursor-pointer"
                   >
                     <span
                       className={cn(
@@ -1378,31 +1497,53 @@ export function DeveloperWorkspace({
                 </div>
               )}
 
+              {/* Pinned Levi Stage — fixed height, never scrolls with the feed */}
+              <div
+                className="flex shrink-0 flex-col items-center justify-start border-b border-white/[0.06] px-3 pt-2"
+                style={{ height: 118 }}
+              >
+                <LeviCompanion
+                  variant="hero"
+                  size={84}
+                  mode="developer"
+                  layoutId="dev-levi-orb"
+                  state={stageState}
+                />
+                {stageActive ? (
+                  <div className="mt-1 flex items-center gap-1.5 text-[11px] text-zinc-500">
+                    <span
+                      className={cn(
+                        "h-1.5 w-1.5 rounded-full",
+                        isStreaming ? "animate-pulse bg-[#10B981]" : "bg-zinc-600"
+                      )}
+                    />
+                    <span>{stageCaption}</span>
+                  </div>
+                ) : (
+                  <>
+                    <div className="mt-1.5 text-[14px] font-semibold tracking-tight text-zinc-100">
+                      What are we working on?
+                    </div>
+                    <span className="mt-1.5 inline-flex items-center gap-1.5 rounded-md border border-white/[0.08] bg-[#18181F] px-2 py-0.5 font-mono text-[10.5px] text-zinc-300">
+                      <FolderGit2 className="h-3 w-3 text-zinc-500" />
+                      <span>{folderBasename || "Cyber-Quant"}</span>
+                    </span>
+                  </>
+                )}
+              </div>
+
               {/* Antigravity Mission Feed */}
-              <div className="flex-1 overflow-y-auto px-3.5 py-4">
+              <div
+                ref={feedRef}
+                className="flex-1 overflow-y-auto px-3.5 py-4"
+                style={{ overflowAnchor: "none" }}
+              >
                 {loadingMessages ? (
                   <div className="py-12 text-center text-xs text-zinc-500">
                     Loading mission timeline...
                   </div>
                 ) : messages.length === 0 ? (
-                  <div className="space-y-4 py-3">
-                    <div className="space-y-1.5">
-                      <div className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-emerald-400/90">
-                        AGENT MANAGER // OPENCODE
-                      </div>
-                      {folderBasename ? (
-                        <span className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.08] bg-[#111114] px-2.5 py-0.5 font-mono text-[11px] text-zinc-300">
-                          <FolderGit2 className="h-3 w-3 text-zinc-400" />
-                          <span>{folderBasename}</span>
-                        </span>
-                      ) : (
-                        <p className="text-[12px] text-zinc-500">
-                          Mount a project folder to begin coding missions.
-                        </p>
-                      )}
-                    </div>
-
-                    <div className="space-y-1.5">
+                  <div className="w-full space-y-1.5">
                       {[
                         {
                           title: "Audit architecture & entrypoints",
@@ -1434,7 +1575,6 @@ export function DeveloperWorkspace({
                           </button>
                         );
                       })}
-                    </div>
                   </div>
                 ) : (
                   <div className="space-y-4">
@@ -1525,7 +1665,16 @@ export function DeveloperWorkspace({
                       return (
                         <div key={msg.id} className="space-y-2">
                           <div className="flex items-center gap-2 text-[11px] text-zinc-400">
-                            <Terminal className="h-3 w-3 text-emerald-400" />
+                            <LeviCompanion
+                              variant="avatar"
+                              size={20}
+                              mode="developer"
+                              state={
+                                isLastAssistant && isStreaming
+                                  ? "thinking"
+                                  : "idle"
+                              }
+                            />
                             <span className="font-medium text-zinc-200">
                               OpenCode
                             </span>
@@ -1660,14 +1809,44 @@ export function DeveloperWorkspace({
                             </>
                           )}
 
-                          {textParts.length > 0 && (
-                            <div className="text-[13px] leading-relaxed text-zinc-200">
-                              <MarkdownRenderer
-                                content={textParts.map((p) => p.text).join("\n")}
-                              />
-                            </div>
-                          )}
-                          </div>
+                           {textParts.length > 0 && (
+                             <div className="text-[13px] leading-relaxed text-zinc-200">
+                               <MarkdownRenderer
+                                 content={textParts.map((p) => p.text).join("\n")}
+                               />
+                             </div>
+                           )}
+                           {textParts.length > 0 && (
+                             <div className="mt-2 flex items-center gap-1">
+                               <button
+                                 type="button"
+                                 onClick={() =>
+                                   navigator.clipboard?.writeText(
+                                     textParts.map((p) => p.text).join("\n")
+                                   )
+                                 }
+                                 className="rounded p-1 text-zinc-500 hover:text-zinc-200 cursor-pointer"
+                                 title="Copy"
+                               >
+                                 Copy
+                               </button>
+                               <button
+                                 type="button"
+                                 className="rounded p-1 text-zinc-500 hover:text-zinc-200 cursor-pointer"
+                                 title="Like"
+                               >
+                                 👍
+                               </button>
+                               <button
+                                 type="button"
+                                 className="rounded p-1 text-zinc-500 hover:text-zinc-200 cursor-pointer"
+                                 title="Dislike"
+                               >
+                                 👎
+                               </button>
+                             </div>
+                           )}
+                           </div>
                         </div>
                       );
                     })}
@@ -1736,7 +1915,7 @@ export function DeveloperWorkspace({
               </div>
 
               {/* Two-Row Uncramped Agent Composer (#18181D) */}
-              <div className="relative shrink-0 border-t border-white/[0.07] bg-[#16161A] p-2.5">
+              <div className="relative shrink-0 border-t border-white/[0.06] bg-[#111115] p-2.5">
                 {refPickerOpen && editorTabs.length > 0 && (
                   <div className="absolute bottom-full left-2.5 right-2.5 z-30 mb-1.5 rounded-lg border border-white/[0.1] bg-[#18181D] p-1.5 shadow-xl">
                     <div className="mb-1 px-1.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
@@ -1764,8 +1943,23 @@ export function DeveloperWorkspace({
                   </div>
                 )}
 
-                <div className="rounded-xl border border-white/[0.1] bg-[#18181D] transition-colors focus-within:border-emerald-500/40">
-                  {/* Attached @file chips */}
+                <div
+                  className="relative rounded-xl transition-all duration-200"
+                  style={{
+                    padding: 1,
+                    background: isComposerFocused || isStreaming
+                      ? "linear-gradient(135deg, #19C3B3, #8A5CFF, #3B6BFF)"
+                      : "rgba(255,255,255,0.08)",
+                    boxShadow:
+                      isComposerFocused || isStreaming
+                        ? "0 0 18px 0 rgba(138,92,255,0.22)"
+                        : "none",
+                  }}
+                >
+                  <div
+                    className="rounded-[11px] bg-[#131318] transition-colors duration-200"
+                  >
+                    {/* Attached @file chips */}
                   {attachments.length > 0 && (
                     <div className="flex flex-wrap items-center gap-1 px-3 pt-2">
                       {attachments.map((att) => (
@@ -1801,6 +1995,8 @@ export function DeveloperWorkspace({
                         handleSendPrompt();
                       }
                     }}
+                    onFocus={() => setIsComposerFocused(true)}
+                    onBlur={() => setIsComposerFocused(false)}
                     placeholder="Assign a coding task or type @ to reference files..."
                     rows={2}
                     className="min-h-[44px] max-h-[140px] w-full resize-none bg-transparent px-3 pt-2.5 pb-1 text-[12.5px] leading-relaxed text-zinc-100 placeholder:text-zinc-500 outline-none"
@@ -1857,6 +2053,7 @@ export function DeveloperWorkspace({
                       </button>
                       <AIModelSelector
                         compact
+                        storageScope="developer"
                         models={availableModels}
                         onRefresh={syncOpenCodeModels}
                         isRefreshing={isRefreshingModels}
@@ -1894,6 +2091,7 @@ export function DeveloperWorkspace({
                         </button>
                       )}
                     </div>
+                  </div>
                   </div>
                 </div>
               </div>

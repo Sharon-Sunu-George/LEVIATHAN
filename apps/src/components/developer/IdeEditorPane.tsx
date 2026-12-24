@@ -96,11 +96,11 @@ export function IdeEditorPane({
         inherit: true,
         rules: [],
         colors: {
-          "editor.background": "#111114",
+          "editor.background": "#0D0D10",
           "editor.lineHighlightBackground": "#18181D",
           "editorLineNumber.foreground": "#52525B",
           "editorLineNumber.activeForeground": "#A1A1AA",
-          "editorGutter.background": "#111114",
+          "editorGutter.background": "#0D0D10",
         },
       });
       monaco.editor.setTheme("leviathan-dark");
@@ -185,7 +185,7 @@ export function IdeEditorPane({
   };
 
   return (
-    <div className="flex min-w-0 flex-1 flex-col bg-[#111114]">
+    <div className="flex min-w-0 flex-1 flex-col bg-[#0D0D10]">
       {/* Editor Tab Bar (34px) */}
       <div className="flex h-[34px] shrink-0 items-center overflow-x-auto border-b border-white/[0.07] bg-[#16161A]">
         {tabs.length === 0 ? (
@@ -301,7 +301,7 @@ export function IdeEditorPane({
           )
         ) : (
           <div className="flex h-full flex-col items-center justify-center px-6 text-center">
-            <div className="mb-3 text-sm font-medium text-zinc-300">
+            <div className="mb-4 text-sm font-medium text-zinc-300">
               LEVIATHAN Monaco Workbench
             </div>
             <div className="grid grid-cols-2 gap-x-8 gap-y-2 text-[12px] text-zinc-500">

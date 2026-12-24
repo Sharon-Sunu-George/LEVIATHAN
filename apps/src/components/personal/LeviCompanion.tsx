@@ -13,10 +13,23 @@ export type LeviExpression =
   | "angry"
   | "sad";
 
-export type LeviState = LeviExpression | "thinking" | "speaking" | "offline";
+export type LeviState =
+  | LeviExpression
+  | "thinking"
+  | "speaking"
+  | "offline"
+  | "executing";
+
+export type LeviMode = "personal" | "developer";
 
 interface LeviCompanionProps {
   variant?: "hero" | "avatar";
+  /** Explicit square dimension in px; overrides the variant's default sizing */
+  size?: number;
+  /** "developer" enables the big round glasses + extra agent animations */
+  mode?: LeviMode;
+  /** Shared layout id for framer-motion morph transitions */
+  layoutId?: string;
   state?: LeviState;
   /** Temporary override pulses */
   happy?: boolean;
@@ -31,6 +44,8 @@ interface LeviCompanionProps {
   composerLength?: number;
   /** Optional normalized audio level (0..1) for mic/TTS modulation */
   audioVolume?: number;
+  /** Alias for audioVolume (0..1) */
+  volume?: number;
   /** Streamed text for 75ms/char phoneme-based mouth animation */
   speakingText?: string;
   onClick?: () => void;
@@ -59,7 +74,7 @@ function normalizeExpression(
   if (state === "thinking") return "typing";
   if (state === "speaking") return "talking";
   if (state === "offline") return "angry";
-  return state;
+  return state as LeviExpression;
 }
 
 function getTalkingShapeFromVolume(vol: number): TalkingShape {
@@ -88,6 +103,9 @@ function getTalkingShapeFromChar(ch: string): TalkingShape {
 
 export function LeviCompanion({
   variant = "hero",
+  size,
+  mode = "personal",
+  layoutId,
   state = "idle",
   happy = false,
   laugh = false,
@@ -97,6 +115,7 @@ export function LeviCompanion({
   inputLength = 0,
   composerLength,
   audioVolume,
+  volume,
   speakingText = "",
   onClick,
   onDoubleClick,
@@ -104,7 +123,19 @@ export function LeviCompanion({
   className,
 }: LeviCompanionProps) {
   const isHero = variant === "hero";
-  const maskId = `levi-eye-mask-${useId().replace(/:/g, "")}`;
+  const isDev = mode === "developer";
+  const D = size ?? (isHero ? 200 : 28);
+  const showGlasses = isDev && D >= 20;
+  const showRichDetail = D >= 64;
+
+  // Sanitized, per-instance ids (React useId may contain chars invalid in url(#id))
+  const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
+  const maskId = `levi-mask-${uid}`;
+  const glowId = `levi-glow-${uid}`;
+  const faceGradId = `levi-face-${uid}`;
+  const glassGradId = `levi-glass-${uid}`;
+  const glintGradId = `levi-glint-${uid}`;
+
   const orbRef = useRef<HTMLDivElement | null>(null);
   const [cutProgress, setCutProgress] = useState(0);
 
@@ -131,18 +162,35 @@ export function LeviCompanion({
   const [laughTick, setLaughTick] = useState(0);
   const [delayedMouthVisible, setDelayedMouthVisible] = useState(false);
   const [delayedEyeLifted, setDelayedEyeLifted] = useState(false);
+  const [thinkAlt, setThinkAlt] = useState(false);
+  const [coffeePhase, setCoffeePhase] = useState<"rest" | "tilt" | "hold">(
+    "rest"
+  );
 
   // Snappy eye saccade spring physics
   const targetGazeX = useMotionValue(0);
   const targetGazeY = useMotionValue(0);
   const gazeX = useSpring(targetGazeX, { stiffness: 280, damping: 24 });
   const gazeY = useSpring(targetGazeY, { stiffness: 280, damping: 24 });
+  // Glasses trail the eyes with a softer spring (~40ms lag "wobble")
+  const glassX = useSpring(targetGazeX, { stiffness: 170, damping: 16, mass: 0.7 });
+  const glassY = useSpring(targetGazeY, { stiffness: 170, damping: 16, mass: 0.7 });
+
+  const isThinkingState = isDev && state === "thinking";
+  const isExecutingState = isDev && state === "executing";
 
   const baseExpr = normalizeExpression(state, happy, laugh);
   const activeExpr: LeviExpression =
     previewExpr && baseExpr === "idle" ? previewExpr : baseExpr;
 
-  // Animate SVG <mask> cutout attributes via requestAnimationFrame (WebView2 ignores CSS transforms inside <mask>)
+  const effVolume =
+    typeof volume === "number"
+      ? Math.max(0, Math.min(1, volume))
+      : typeof audioVolume === "number"
+        ? Math.max(0, Math.min(1, audioVolume))
+        : undefined;
+
+  // Animate SVG <mask> cutout attributes via requestAnimationFrame
   useEffect(() => {
     if (activeExpr !== "happy" && activeExpr !== "angry" && activeExpr !== "sad") {
       setCutProgress(0);
@@ -157,7 +205,6 @@ export function LeviCompanion({
 
     const tick = (now: number) => {
       const t = Math.min(1, (now - start) / duration);
-      // Cubic ease-out
       const eased = 1 - Math.pow(1 - t, 3);
       setCutProgress(eased);
       if (t < 1) {
@@ -169,21 +216,25 @@ export function LeviCompanion({
     return () => cancelAnimationFrame(rafId);
   }, [activeExpr]);
 
+  const suppressMouth = isThinkingState || isExecutingState;
+  // LOD: small developer orbs (message avatar / status micro) show eyes + glasses only
+  const compactLod = isDev && D < 64;
+  const hideProps = suppressMouth || compactLod;
+
   const hasMouthOrDots =
-    activeExpr === "typing" ||
-    activeExpr === "talking" ||
-    activeExpr === "happy" ||
-    activeExpr === "laugh" ||
-    activeExpr === "surprised" ||
-    (activeExpr === "listening" && !isMicActive) ||
-    activeExpr === "angry" ||
-    activeExpr === "sad";
+    !hideProps &&
+    (activeExpr === "typing" ||
+      activeExpr === "talking" ||
+      activeExpr === "happy" ||
+      activeExpr === "laugh" ||
+      activeExpr === "surprised" ||
+      (activeExpr === "listening" && !isMicActive) ||
+      activeExpr === "angry" ||
+      activeExpr === "sad");
 
   const wantsEyesLifted = hasMouthOrDots || activeExpr === "listening";
 
-  // Sequenced Transition Choreography:
-  // Showing mouth/dots: lift eyes (250ms) first, then pop mouth/dots in.
-  // Hiding mouth/dots: shrink mouth/dots (150ms) first, then lower eyes.
+  // Sequenced Transition Choreography
   useEffect(() => {
     let t1: ReturnType<typeof setTimeout> | undefined;
     let t2: ReturnType<typeof setTimeout> | undefined;
@@ -204,7 +255,7 @@ export function LeviCompanion({
     };
   }, [wantsEyesLifted, hasMouthOrDots]);
 
-  // Laugh choreography: 80ms pill squash -> swap to > < chevrons + 150ms bounce/mouth toggle
+  // Laugh choreography
   useEffect(() => {
     if (activeExpr !== "laugh") {
       setLaughPhase("none");
@@ -225,9 +276,9 @@ export function LeviCompanion({
     return () => clearInterval(id);
   }, [laughPhase]);
 
-  // Typing expression: sideways scan +-3 every 1.2s
+  // Typing expression: sideways scan ±3 every 600ms
   useEffect(() => {
-    if (activeExpr !== "typing") {
+    if (activeExpr !== "typing" || isThinkingState) {
       setTypingSweep(0);
       return;
     }
@@ -236,18 +287,64 @@ export function LeviCompanion({
       setTypingSweep((prev) => (prev <= 0 ? 3 : -3));
     }, 600);
     return () => clearInterval(id);
-  }, [activeExpr]);
+  }, [activeExpr, isThinkingState]);
 
-  // Talking expression: advance speakingText at 75ms/char when audioVolume is not provided
+  // Thinking: alternate up-right / up-left every 1.6s
   useEffect(() => {
-    if (activeExpr !== "talking" || typeof audioVolume === "number") {
+    if (!isThinkingState) {
+      setThinkAlt(false);
+      return;
+    }
+    const id = setInterval(() => setThinkAlt((v) => !v), 1600);
+    return () => clearInterval(id);
+  }, [isThinkingState]);
+
+  // Executing: coffee sip cycle (~4s)
+  useEffect(() => {
+    if (!isExecutingState) {
+      setCoffeePhase("rest");
+      return;
+    }
+    let cancelled = false;
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    const loop = () => {
+      setCoffeePhase("rest");
+      timers.push(
+        setTimeout(() => {
+          if (cancelled) return;
+          setCoffeePhase("tilt");
+          timers.push(
+            setTimeout(() => {
+              if (cancelled) return;
+              setCoffeePhase("hold");
+              timers.push(
+                setTimeout(() => {
+                  if (cancelled) return;
+                  loop();
+                }, 700)
+              );
+            }, 450)
+          );
+        }, 3300)
+      );
+    };
+    loop();
+    return () => {
+      cancelled = true;
+      timers.forEach(clearTimeout);
+    };
+  }, [isExecutingState]);
+
+  // Talking expression: advance speakingText at 75ms/char when no volume
+  useEffect(() => {
+    if (activeExpr !== "talking" || typeof effVolume === "number") {
       return;
     }
     const id = setInterval(() => {
       setCharIndex((i) => i + 1);
     }, 75);
     return () => clearInterval(id);
-  }, [activeExpr, audioVolume]);
+  }, [activeExpr, effVolume]);
 
   useEffect(() => {
     if (activeExpr !== "talking") {
@@ -302,7 +399,7 @@ export function LeviCompanion({
     };
   }, [isHero, activeExpr, isMicActive, isComposerActive, targetGazeX, targetGazeY]);
 
-  // Idle Look-Around every 2–3s (±5.5 X, ±2.0 Y, 1/3 return to center)
+  // Idle Look-Around every 2–3s
   useEffect(() => {
     if (!isHero || activeExpr !== "idle" || isCursorActive) {
       setIdleGlance({ x: 0, y: 0 });
@@ -331,6 +428,18 @@ export function LeviCompanion({
   // Gaze Priority Resolver
   useEffect(() => {
     if (!isHero) return;
+
+    if (isThinkingState) {
+      targetGazeX.set(thinkAlt ? -3.5 : 5.5);
+      targetGazeY.set(-5.5);
+      return;
+    }
+
+    if (isExecutingState) {
+      targetGazeX.set(5.5);
+      targetGazeY.set(3.5);
+      return;
+    }
 
     if (activeExpr === "listening") {
       if (isMicActive) {
@@ -362,6 +471,9 @@ export function LeviCompanion({
     }
   }, [
     isHero,
+    isThinkingState,
+    isExecutingState,
+    thinkAlt,
     activeExpr,
     isMicActive,
     effectiveInputLength,
@@ -372,7 +484,7 @@ export function LeviCompanion({
     targetGazeY,
   ]);
 
-  // Natural blinks: 3-5s (idle/talking), 4-6s (listening), 5-7s (sad), off in laugh
+  // Natural blinks
   useEffect(() => {
     if (activeExpr === "laugh" || activeExpr === "surprised") {
       setIsBlinking(false);
@@ -450,14 +562,13 @@ export function LeviCompanion({
     onDoubleClick?.();
   };
 
-  const micVol =
-    typeof audioVolume === "number" ? Math.max(0, Math.min(1, audioVolume)) : 0;
+  const micVol = effVolume ?? 0;
 
   // Eye geometry per expression
   const isCuriousTyping = activeExpr === "listening" && !isMicActive;
-  const eyeWidth =
+  let eyeWidth =
     activeExpr === "surprised" || isCuriousTyping ? 12.32 : 11;
-  const eyeHeight =
+  let eyeHeight =
     activeExpr === "surprised" || isCuriousTyping
       ? 34.5
       : activeExpr === "typing" || activeExpr === "sad"
@@ -465,7 +576,7 @@ export function LeviCompanion({
         : activeExpr === "listening"
           ? 30 * (1.08 + micVol * 0.04)
           : 30;
-  const eyeY =
+  let eyeY =
     activeExpr === "surprised" || isCuriousTyping
       ? 29
       : activeExpr === "typing" || activeExpr === "sad"
@@ -476,10 +587,23 @@ export function LeviCompanion({
             ? 31
             : 35;
 
+  if (isThinkingState) {
+    eyeWidth = 11;
+    eyeHeight = 30 * 0.85;
+    eyeY = 33;
+  } else if (isExecutingState) {
+    eyeWidth = 11;
+    eyeHeight = 30;
+    eyeY = 35;
+  }
+
   const leftEyeX = 33.5 - eyeWidth / 2;
   const rightEyeX = 66.5 - eyeWidth / 2;
-  const isSquashed = isBlinking || laughPhase === "squash";
-  const effectiveScaleY = isSquashed ? 0.1 : 1;
+  const coffeeClosed =
+    isExecutingState && (coffeePhase === "tilt" || coffeePhase === "hold");
+  const isSquashed =
+    isBlinking || laughPhase === "squash" || coffeeClosed;
+  const effectiveScaleY = coffeeClosed ? 0.12 : isSquashed ? 0.1 : 1;
 
   // Talking mouth shape
   const activeChar =
@@ -487,15 +611,21 @@ export function LeviCompanion({
       ? speakingText[charIndex % speakingText.length]
       : "a";
   const talkingShape: TalkingShape =
-    typeof audioVolume === "number"
+    typeof effVolume === "number"
       ? getTalkingShapeFromVolume(micVol)
       : getTalkingShapeFromChar(activeChar);
 
   const isAngry = activeExpr === "angry";
 
+  // Glasses geometry (viewBox units)
+  const lensCy = hasMouthOrDots ? 46 : 50;
+  const glassStroke = Math.max(3.6, 150 / D);
+  const fogged = coffeeClosed;
+
   return (
     <motion.div
       ref={orbRef}
+      layoutId={layoutId}
       role={onClick ? "button" : undefined}
       tabIndex={onClick ? 0 : undefined}
       onClick={handleClick}
@@ -523,13 +653,7 @@ export function LeviCompanion({
                 ? { x: 0, y: -3, scale: 1 }
                 : activeExpr === "sad"
                   ? { x: 0, y: [0, 1, 0], scale: 1 }
-                  : activeExpr === "idle"
-                    ? {
-                        x: 0,
-                        y: 0,
-                        scale: isOrbHovered ? 1.02 : [1, 1.015, 1],
-                      }
-                    : { x: 0, y: 0, scale: isOrbHovered ? 1.02 : 1 }
+                  : { x: 0, y: 0, scale: isOrbHovered ? 1.02 : 1 }
           : { x: 0, y: 0, scale: 1 }
       }
       transition={
@@ -541,17 +665,17 @@ export function LeviCompanion({
               ? { duration: 0.25, ease: "easeOut" }
               : activeExpr === "sad"
                 ? { y: { duration: 2, repeat: Infinity, ease: "easeInOut" } }
-                : isHero && activeExpr === "idle" && !isOrbHovered
-                  ? { scale: { duration: 3, repeat: Infinity, ease: "easeInOut" } }
-                  : { duration: 0.22, ease: "easeOut" }
+                : { duration: 0.22, ease: "easeOut" }
       }
       style={
-        isHero
-          ? {
-              width: "clamp(170px, 22vw, 210px)",
-              height: "clamp(170px, 22vw, 210px)",
-            }
-          : { width: 28, height: 28 }
+        size !== undefined
+          ? { width: size, height: size }
+          : isHero
+            ? {
+                width: "clamp(170px, 22vw, 210px)",
+                height: "clamp(170px, 22vw, 210px)",
+              }
+            : { width: 28, height: 28 }
       }
       className={cn(
         "relative inline-flex shrink-0 items-center justify-center select-none outline-none",
@@ -560,7 +684,8 @@ export function LeviCompanion({
         className
       )}
     >
-      {/* Continuous Rotating Bloom Aura (untouched geometry, tints #FF4D6D in angry) */}
+      <div className="levi-breathe relative flex h-full w-full items-center justify-center">
+      {/* Continuous Rotating Bloom Aura */}
       <motion.div
         animate={{
           rotate: 360,
@@ -571,7 +696,8 @@ export function LeviCompanion({
             duration:
               activeExpr === "typing" ||
               activeExpr === "talking" ||
-              activeExpr === "laugh"
+              activeExpr === "laugh" ||
+              isThinkingState
                 ? 1.5
                 : 4.5,
             repeat: Infinity,
@@ -589,7 +715,7 @@ export function LeviCompanion({
         )}
       />
 
-      {/* Angry tint overlay on bloom aura (300ms blend) */}
+      {/* Angry tint overlay on bloom aura */}
       <motion.div
         animate={{ opacity: isAngry ? (isHero ? 0.95 : 0.6) : 0 }}
         transition={{ duration: 0.3, ease: "easeInOut" }}
@@ -602,16 +728,14 @@ export function LeviCompanion({
 
       {/* Crisp Hugging Luminous Edge Ring */}
       <motion.div
-        animate={{
-          rotate: 360,
-          opacity: 1,
-        }}
+        animate={{ rotate: 360, opacity: 1 }}
         transition={{
           rotate: {
             duration:
               activeExpr === "typing" ||
               activeExpr === "talking" ||
-              activeExpr === "laugh"
+              activeExpr === "laugh" ||
+              isThinkingState
                 ? 1.2
                 : 3.2,
             repeat: Infinity,
@@ -628,7 +752,7 @@ export function LeviCompanion({
         )}
       />
 
-      {/* Angry tint overlay on existing outer rim (300ms blend) */}
+      {/* Angry tint overlay on outer rim */}
       <motion.div
         animate={{ opacity: isAngry ? 1 : 0 }}
         transition={{ duration: 0.3, ease: "easeInOut" }}
@@ -653,22 +777,36 @@ export function LeviCompanion({
             : "inset 0 0 8px rgba(37, 99, 235, 0.15)",
         }}
       >
-        {/* Top-Left Specular Glass Reflection */}
-        <div
-          className="pointer-events-none absolute top-[8%] left-[12%] h-[36%] w-[52%] -rotate-20 rounded-full"
-          style={{
-            background:
-              "radial-gradient(ellipse at 38% 32%, rgba(255,255,255,0.14) 0%, rgba(255,255,255,0.03) 52%, transparent 74%)",
-          }}
-        />
-
-        {/* Normalized 100x100 Inner SVG Face (No Outer Ring) */}
+        {/* Normalized 100x100 Inner SVG Face */}
         <svg
           viewBox="0 0 100 100"
           className="pointer-events-none relative z-10 h-full w-full overflow-visible"
         >
           <defs>
-            <filter id="levi-glow" x="-40%" y="-40%" width="180%" height="180%">
+            <radialGradient
+              id={faceGradId}
+              cx="35%"
+              cy="28%"
+              r="78%"
+            >
+              <stop offset="0%" stopColor="#1A1B25" />
+              <stop offset="55%" stopColor="#0C0C13" />
+              <stop offset="100%" stopColor="#07070B" />
+            </radialGradient>
+
+            <linearGradient id={glassGradId} x1="0%" y1="0%" x2="100%" y2="0%">
+              <stop offset="0%" stopColor="#2FB7AA" />
+              <stop offset="50%" stopColor="#8A6CF0" />
+              <stop offset="100%" stopColor="#4F70F0" />
+            </linearGradient>
+
+            <linearGradient id={glintGradId} x1="0%" y1="0%" x2="100%" y2="0%">
+              <stop offset="0%" stopColor="rgba(255,255,255,0)" />
+              <stop offset="50%" stopColor="rgba(255,255,255,0.85)" />
+              <stop offset="100%" stopColor="rgba(255,255,255,0)" />
+            </linearGradient>
+
+            <filter id={glowId} x="-40%" y="-40%" width="180%" height="180%">
               <feDropShadow
                 dx="0"
                 dy="0"
@@ -711,11 +849,11 @@ export function LeviCompanion({
                   return (
                     <>
                       <polygon
-                        points={`20,${15 + dy} 45,${15 + dy} 45,${41 + dy} 20,${26 + dy}`}
+                        points={`27,${30 + dy} 40,${38 + dy} 40,0 27,0`}
                         fill="black"
                       />
                       <polygon
-                        points={`80,${15 + dy} 55,${15 + dy} 55,${41 + dy} 80,${26 + dy}`}
+                        points={`73,${30 + dy} 60,${38 + dy} 60,0 73,0`}
                         fill="black"
                       />
                     </>
@@ -727,11 +865,11 @@ export function LeviCompanion({
                   return (
                     <>
                       <polygon
-                        points={`20,${15 + dy} 45,${15 + dy} 45,${28 + dy} 20,${43 + dy}`}
+                        points={`27,${39 + dy} 40,${31 + dy} 40,0 27,0`}
                         fill="black"
                       />
                       <polygon
-                        points={`80,${15 + dy} 55,${15 + dy} 55,${28 + dy} 80,${43 + dy}`}
+                        points={`73,${39 + dy} 60,${31 + dy} 60,0 73,0`}
                         fill="black"
                       />
                     </>
@@ -740,10 +878,40 @@ export function LeviCompanion({
             </mask>
           </defs>
 
+          {/* Face sphere fill + specular highlight */}
+          <circle cx="50" cy="50" r="50" fill={`url(#${faceGradId})`} />
+          <ellipse
+            cx="38"
+            cy="26"
+            rx="18"
+            ry="10"
+            transform="rotate(-25 38 26)"
+            fill="#FFFFFF"
+            opacity={0.04}
+          />
+
           <g transform="translate(50 50) scale(0.92) translate(-50 -50)">
+            {/* Thinking spinner arc */}
+            {isThinkingState && !compactLod && (
+              <motion.circle
+                cx={50}
+                cy={50}
+                r={46}
+                fill="none"
+                stroke="#FFFFFF"
+                strokeOpacity={0.6}
+                strokeWidth={2.4}
+                strokeLinecap="round"
+                strokeDasharray="35 254"
+                animate={{ rotate: 360 }}
+                transition={{ duration: 1.4, repeat: Infinity, ease: "linear" }}
+                style={{ transformBox: "fill-box", transformOrigin: "center" }}
+              />
+            )}
+
             <motion.g style={isHero ? { x: gazeX, y: gazeY } : undefined}>
               {/* Eyes */}
-              <g filter="url(#levi-glow)">
+              <g filter={`url(#${glowId})`}>
                 {laughPhase === "chevrons" ? (
                   <>
                     <motion.path
@@ -773,25 +941,10 @@ export function LeviCompanion({
                   </>
                 ) : (
                   <g mask={`url(#${maskId})`}>
-                    <motion.rect
-                      rx={eyeWidth / 2}
-                      fill="#FFFFFF"
+                    <motion.g
                       style={{ transformBox: "fill-box", transformOrigin: "center" }}
-                      animate={{
-                        x: leftEyeX,
-                        y: eyeY,
-                        width: eyeWidth,
-                        height: eyeHeight,
-                        scaleY: effectiveScaleY,
-                      }}
+                      animate={{ scaleY: effectiveScaleY }}
                       transition={{
-                        x: { duration: 0.12, ease: "easeOut" },
-                        y: { duration: 0.25, ease: "easeInOut" },
-                        width: { duration: 0.12, ease: "easeOut" },
-                        height: {
-                          duration: activeExpr === "listening" ? 0.1 : 0.16,
-                          ease: "easeOut",
-                        },
                         scaleY: {
                           duration:
                             laughPhase === "squash"
@@ -802,26 +955,20 @@ export function LeviCompanion({
                           ease: "easeInOut",
                         },
                       }}
-                    />
-                    <motion.rect
-                      rx={eyeWidth / 2}
-                      fill="#FFFFFF"
+                    >
+                      <rect
+                        x={leftEyeX}
+                        y={eyeY}
+                        width={eyeWidth}
+                        height={eyeHeight}
+                        rx={eyeWidth / 2}
+                        fill="#FFFFFF"
+                      />
+                    </motion.g>
+                    <motion.g
                       style={{ transformBox: "fill-box", transformOrigin: "center" }}
-                      animate={{
-                        x: rightEyeX,
-                        y: eyeY,
-                        width: eyeWidth,
-                        height: eyeHeight,
-                        scaleY: effectiveScaleY,
-                      }}
+                      animate={{ scaleY: effectiveScaleY }}
                       transition={{
-                        x: { duration: 0.12, ease: "easeOut" },
-                        y: { duration: 0.25, ease: "easeInOut" },
-                        width: { duration: 0.12, ease: "easeOut" },
-                        height: {
-                          duration: activeExpr === "listening" ? 0.1 : 0.16,
-                          ease: "easeOut",
-                        },
                         scaleY: {
                           duration:
                             laughPhase === "squash"
@@ -832,13 +979,22 @@ export function LeviCompanion({
                           ease: "easeInOut",
                         },
                       }}
-                    />
+                    >
+                      <rect
+                        x={rightEyeX}
+                        y={eyeY}
+                        width={eyeWidth}
+                        height={eyeHeight}
+                        rx={eyeWidth / 2}
+                        fill="#FFFFFF"
+                      />
+                    </motion.g>
                   </g>
                 )}
               </g>
 
               {/* Mouth / Dots Area */}
-              <g filter="url(#levi-glow)">
+              <g filter={`url(#${glowId})`}>
                 <AnimatePresence mode="wait">
                   {delayedMouthVisible && activeExpr === "typing" ? (
                     <motion.g
@@ -847,10 +1003,7 @@ export function LeviCompanion({
                       animate={{
                         scale: 1,
                         opacity: 1,
-                        transition: {
-                          duration: 0.22,
-                          ease: [0.3, 1.7, 0.5, 1],
-                        },
+                        transition: { duration: 0.22, ease: [0.3, 1.7, 0.5, 1] },
                       }}
                       exit={{
                         scale: 0,
@@ -867,10 +1020,7 @@ export function LeviCompanion({
                           r={2.25}
                           fill="#FFFFFF"
                           style={{ transformBox: "fill-box", transformOrigin: "center" }}
-                          animate={{
-                            y: [0, -2.5, 0],
-                            opacity: [0.7, 1, 0.7],
-                          }}
+                          animate={{ y: [0, -2.5, 0], opacity: [0.7, 1, 0.7] }}
                           transition={{
                             duration: 0.6,
                             repeat: Infinity,
@@ -887,10 +1037,7 @@ export function LeviCompanion({
                       animate={{
                         scale: 1,
                         opacity: 1,
-                        transition: {
-                          duration: 0.22,
-                          ease: [0.3, 1.7, 0.5, 1],
-                        },
+                        transition: { duration: 0.22, ease: [0.3, 1.7, 0.5, 1] },
                       }}
                       exit={{
                         scale: 0,
@@ -900,15 +1047,9 @@ export function LeviCompanion({
                       style={{ transformBox: "fill-box", transformOrigin: "center" }}
                     >
                       {laughTick === 0 ? (
-                        <path
-                          d="M 40 67 L 60 67 C 60 79, 40 79, 40 67 Z"
-                          fill="#FFFFFF"
-                        />
+                        <path d="M 40 67 L 60 67 C 60 79, 40 79, 40 67 Z" fill="#FFFFFF" />
                       ) : (
-                        <path
-                          d="M 42 67 L 58 67 C 58 76.3, 42 76.3, 42 67 Z"
-                          fill="#FFFFFF"
-                        />
+                        <path d="M 42 67 L 58 67 C 58 76.3, 42 76.3, 42 67 Z" fill="#FFFFFF" />
                       )}
                     </motion.g>
                   ) : delayedMouthVisible && activeExpr === "talking" ? (
@@ -918,10 +1059,7 @@ export function LeviCompanion({
                       animate={{
                         scale: 1,
                         opacity: 1,
-                        transition: {
-                          duration: 0.22,
-                          ease: [0.3, 1.7, 0.5, 1],
-                        },
+                        transition: { duration: 0.22, ease: [0.3, 1.7, 0.5, 1] },
                       }}
                       exit={{
                         scale: 0,
@@ -939,31 +1077,13 @@ export function LeviCompanion({
                           strokeLinecap="round"
                         />
                       ) : talkingShape === "small" ? (
-                        <ellipse
-                          cx={50}
-                          cy={70}
-                          rx={3.5}
-                          ry={2.5}
-                          fill="#FFFFFF"
-                        />
+                        <ellipse cx={50} cy={70} rx={3.5} ry={2.5} fill="#FFFFFF" />
                       ) : talkingShape === "mid" ? (
-                        <path
-                          d="M 43 66.5 L 57 66.5 C 57 74.5, 43 74.5, 43 66.5 Z"
-                          fill="#FFFFFF"
-                        />
+                        <path d="M 43 66.5 L 57 66.5 C 57 74.5, 43 74.5, 43 66.5 Z" fill="#FFFFFF" />
                       ) : talkingShape === "wide" ? (
-                        <path
-                          d="M 40.5 66.5 L 59.5 66.5 C 59.5 77.8, 40.5 77.8, 40.5 66.5 Z"
-                          fill="#FFFFFF"
-                        />
+                        <path d="M 40.5 66.5 L 59.5 66.5 C 59.5 77.8, 40.5 77.8, 40.5 66.5 Z" fill="#FFFFFF" />
                       ) : (
-                        <ellipse
-                          cx={50}
-                          cy={70}
-                          rx={4}
-                          ry={5}
-                          fill="#FFFFFF"
-                        />
+                        <ellipse cx={50} cy={70} rx={4} ry={5} fill="#FFFFFF" />
                       )}
                     </motion.g>
                   ) : delayedMouthVisible &&
@@ -979,10 +1099,7 @@ export function LeviCompanion({
                       animate={{
                         scale: 1,
                         opacity: 1,
-                        transition: {
-                          duration: 0.22,
-                          ease: [0.3, 1.7, 0.5, 1],
-                        },
+                        transition: { duration: 0.22, ease: [0.3, 1.7, 0.5, 1] },
                       }}
                       exit={{
                         scale: 0,
@@ -994,7 +1111,7 @@ export function LeviCompanion({
                   ) : delayedMouthVisible && activeExpr === "happy" ? (
                     <motion.path
                       key="mouth-happy"
-                      d="M 44 68 Q 50 74 56 68"
+                      d="M 44 68 Q 50 71 56 68"
                       fill="none"
                       stroke="#FFFFFF"
                       strokeWidth={3.3}
@@ -1003,10 +1120,7 @@ export function LeviCompanion({
                       animate={{
                         scale: 1,
                         opacity: 1,
-                        transition: {
-                          duration: 0.22,
-                          ease: [0.3, 1.7, 0.5, 1],
-                        },
+                        transition: { duration: 0.22, ease: [0.3, 1.7, 0.5, 1] },
                       }}
                       exit={{
                         scale: 0,
@@ -1027,10 +1141,7 @@ export function LeviCompanion({
                       animate={{
                         scale: 1,
                         opacity: 1,
-                        transition: {
-                          duration: 0.22,
-                          ease: [0.3, 1.7, 0.5, 1],
-                        },
+                        transition: { duration: 0.22, ease: [0.3, 1.7, 0.5, 1] },
                       }}
                       exit={{
                         scale: 0,
@@ -1051,10 +1162,7 @@ export function LeviCompanion({
                       animate={{
                         scale: 1,
                         opacity: 1,
-                        transition: {
-                          duration: 0.22,
-                          ease: [0.3, 1.7, 0.5, 1],
-                        },
+                        transition: { duration: 0.22, ease: [0.3, 1.7, 0.5, 1] },
                       }}
                       exit={{
                         scale: 0,
@@ -1066,9 +1174,203 @@ export function LeviCompanion({
                   ) : null}
                 </AnimatePresence>
               </g>
+
+              {/* Executing coffee mug + steam (D >= 64) */}
+              {isExecutingState && showRichDetail && (
+                <g>
+                  <motion.g
+                    initial={false}
+                    animate={
+                      coffeePhase === "rest"
+                        ? { x: 0, y: 0, rotate: 0 }
+                        : { x: -21, y: -13, rotate: -28 }
+                    }
+                    transition={{ duration: 0.45, ease: "easeInOut" }}
+                    style={{ transformBox: "fill-box", transformOrigin: "center" }}
+                  >
+                    <rect
+                      x={68}
+                      y={60}
+                      width={17}
+                      height={12}
+                      rx={2}
+                      fill="#FFFFFF"
+                    />
+                    <path
+                      d="M 85 63 q 5 0 5 3 q 0 3 -5 3"
+                      fill="none"
+                      stroke="#FFFFFF"
+                      strokeWidth={2}
+                      strokeLinecap="round"
+                    />
+                    <rect x={68} y={67.5} width={17} height={4.5} rx={1.5} fill={`url(#${glassGradId})`} />
+                  </motion.g>
+
+                  {/* Steam */}
+                  {coffeePhase === "rest" &&
+                    [0, 1].map((i) => (
+                      <motion.path
+                        key={`steam-${i}`}
+                        d="M 74 57 q 2 -3 0 -6 q -2 -3 0 -6"
+                        fill="none"
+                        stroke="#CFD3DA"
+                        strokeWidth={1.4}
+                        strokeLinecap="round"
+                        style={{ transformBox: "fill-box", transformOrigin: "bottom" }}
+                        animate={{ y: [2, -5], opacity: [0, 0.8, 0] }}
+                        transition={{
+                          duration: 2,
+                          repeat: Infinity,
+                          delay: i * 1,
+                          ease: "easeInOut",
+                        }}
+                      />
+                    ))}
+                </g>
+              )}
+
+              {/* Thinking thought bubbles (D >= 64) */}
+              {isThinkingState && showRichDetail && (
+                <g>
+                  {[
+                    { r: 7.25, cx: 76, cy: 24 },
+                    { r: 5, cx: 84, cy: 16 },
+                    { r: 3.5, cx: 90, cy: 9 },
+                  ].map((b, i) => (
+                    <motion.circle
+                      key={`bubble-${i}`}
+                      cx={b.cx}
+                      cy={b.cy}
+                      r={b.r}
+                      fill="#CFD3DA"
+                      animate={{ y: [3, -5, 3], opacity: [0.15, 0.85, 0.15] }}
+                      transition={{
+                        duration: 1.8,
+                        repeat: Infinity,
+                        delay: i * 0.3,
+                        ease: "easeInOut",
+                      }}
+                    />
+                  ))}
+                </g>
+              )}
+
+              {/* Happy glint sweep across the face */}
+              {activeExpr === "happy" && (
+                <motion.g
+                  initial={{ x: -60, opacity: 0 }}
+                  animate={{ x: 60, opacity: [0, 0.8, 0] }}
+                  transition={{ duration: 0.3, ease: "easeInOut" }}
+                >
+                  <rect
+                    x={30}
+                    y={0}
+                    width={14}
+                    height={100}
+                    fill={`url(#${glintGradId})`}
+                  />
+                </motion.g>
+              )}
             </motion.g>
+
+            {/* Big Round Developer Glasses (on top of eyes) */}
+            {showGlasses && (
+              <motion.g
+                initial={{ y: -30, opacity: 0 }}
+                animate={{ y: 0, opacity: 1 }}
+                transition={{ duration: 0.25, ease: "easeOut" }}
+              >
+                <motion.g style={{ x: glassX, y: glassY }}>
+                  {/* Lenses */}
+                  <circle
+                    cx={27.6}
+                    cy={lensCy}
+                    r={19.5}
+                    fill="none"
+                    stroke={`url(#${glassGradId})`}
+                    strokeWidth={glassStroke}
+                  />
+                  <circle
+                    cx={72.4}
+                    cy={lensCy}
+                    r={19.5}
+                    fill="none"
+                    stroke={`url(#${glassGradId})`}
+                    strokeWidth={glassStroke}
+                  />
+                  {/* Bridge */}
+                  <path
+                    d="M 47 47 Q 50 43 53 47"
+                    fill="none"
+                    stroke={`url(#${glassGradId})`}
+                    strokeWidth={glassStroke}
+                    strokeLinecap="round"
+                  />
+                  {/* Side arms */}
+                  <path
+                    d="M 8.1 47 L 2 43"
+                    fill="none"
+                    stroke={`url(#${glassGradId})`}
+                    strokeWidth={glassStroke}
+                    strokeLinecap="round"
+                  />
+                  <path
+                    d="M 91.9 47 L 98 43"
+                    fill="none"
+                    stroke={`url(#${glassGradId})`}
+                    strokeWidth={glassStroke}
+                    strokeLinecap="round"
+                  />
+                  {/* Upper-right lens glints */}
+                  {D >= 20 && (
+                    <>
+                      <line
+                        x1={27.6 + 5}
+                        y1={lensCy - 13}
+                        x2={27.6 + 11}
+                        y2={lensCy - 7}
+                        stroke="#FFFFFF"
+                        strokeOpacity={0.6}
+                        strokeWidth={2}
+                        strokeLinecap="round"
+                      />
+                      <line
+                        x1={72.4 + 5}
+                        y1={lensCy - 13}
+                        x2={72.4 + 11}
+                        y2={lensCy - 7}
+                        stroke="#FFFFFF"
+                        strokeOpacity={0.6}
+                        strokeWidth={2}
+                        strokeLinecap="round"
+                      />
+                    </>
+                  )}
+                  {/* Coffee sip lens fog */}
+                  <motion.circle
+                    cx={27.6}
+                    cy={lensCy}
+                    r={19.5}
+                    fill="rgba(255,255,255,0.45)"
+                    initial={false}
+                    animate={{ opacity: fogged ? 1 : 0 }}
+                    transition={{ duration: fogged ? 0.3 : 1.4, ease: "easeInOut" }}
+                  />
+                  <motion.circle
+                    cx={72.4}
+                    cy={lensCy}
+                    r={19.5}
+                    fill="rgba(255,255,255,0.45)"
+                    initial={false}
+                    animate={{ opacity: fogged ? 1 : 0 }}
+                    transition={{ duration: fogged ? 0.3 : 1.4, ease: "easeInOut" }}
+                  />
+                </motion.g>
+              </motion.g>
+            )}
           </g>
         </svg>
+      </div>
       </div>
     </motion.div>
   );

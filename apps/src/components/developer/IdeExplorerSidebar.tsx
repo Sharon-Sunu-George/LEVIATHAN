@@ -197,32 +197,27 @@ export function IdeExplorerSidebar({
             }
             style={{ paddingLeft: `${depth * 12 + 8}px` }}
             className={cn(
-              "group flex h-6 items-center justify-between pr-2 text-[12px] transition-colors cursor-pointer select-none",
-              isActive
-                ? "bg-white/[0.09] text-white"
-                : "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-100"
+               "group flex h-[22px] items-center justify-between pr-2 text-[12px] tracking-[-0.01em] transition-colors cursor-pointer select-none",
+               isActive
+                 ? "bg-white/[0.09] text-white"
+                 : "text-zinc-300 hover:bg-white/[0.04] hover:text-zinc-100"
             )}
           >
             <div className="flex min-w-0 flex-1 items-center gap-1.5">
-              {node.is_dir ? (
-                <>
-                  {isExpanded ? (
-                    <ChevronDown className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
-                  ) : (
-                    <ChevronRight className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
-                  )}
-                  {isExpanded ? (
-                    <FolderOpen className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
-                  ) : (
-                    <Folder className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
-                  )}
-                </>
-              ) : (
+               {node.is_dir ? (
+                 <>
+                   {isExpanded ? (
+                     <ChevronDown className="h-[11px] w-[11px] shrink-0 text-zinc-500" strokeWidth={1.75} />
+                   ) : (
+                     <ChevronRight className="h-[11px] w-[11px] shrink-0 text-zinc-500" strokeWidth={1.75} />
+                   )}
+                 </>
+               ) : (
                 <>
                   <span className="w-3.5 shrink-0" />
-                  <FileCode2
-                    className={cn(
-                      "h-3.5 w-3.5 shrink-0",
+                   <FileCode2
+                     className={cn(
+                       "h-3 w-3 shrink-0",
                       getExtensionBadgeColor(node.extension)
                     )}
                   />
@@ -282,11 +277,11 @@ export function IdeExplorerSidebar({
   return (
     <aside
       style={{ width }}
-      className="flex shrink-0 flex-col border-r border-white/[0.07] bg-[#16161A] text-zinc-200"
+      className="flex shrink-0 flex-col border-r border-white/[0.06] bg-[#111115] text-zinc-200"
     >
       {activeView === "explorer" && (
         <>
-          <div className="flex h-9 shrink-0 items-center justify-between border-b border-white/[0.07] px-3">
+          <div className="flex h-9 shrink-0 items-center justify-between border-b border-white/[0.06] px-3">
             <span className="text-[11px] font-semibold uppercase tracking-[0.08em] text-zinc-400">
               {folderBasename ? folderBasename : "Explorer"}
             </span>
@@ -406,7 +401,7 @@ export function IdeExplorerSidebar({
 
       {activeView === "sessions" && (
         <>
-          <div className="flex h-9 shrink-0 items-center justify-between border-b border-white/[0.07] px-3">
+          <div className="flex h-9 shrink-0 items-center justify-between border-b border-white/[0.06] px-3">
             <span className="text-[11px] font-semibold uppercase tracking-[0.08em] text-zinc-400">
               Coding Sessions
             </span>

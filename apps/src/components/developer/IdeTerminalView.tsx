@@ -32,10 +32,11 @@ export function IdeTerminalView({
     if (!el) return;
 
     const term = new Terminal({
-      cursorBlink: true,
-      fontFamily: "'JetBrains Mono', Consolas, monospace",
-      fontSize: 12.5,
-      lineHeight: 1.35,
+    cursorBlink: true,
+    fontFamily: "'JetBrains Mono', 'Cascadia Code', 'Fira Code', Consolas, monospace",
+    fontSize: 12,
+    lineHeight: 1.45,
+    letterSpacing: 0,
       theme: {
         background: "#0C0C0E",
         foreground: "#E4E4E7",

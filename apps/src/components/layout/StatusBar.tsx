@@ -2,6 +2,7 @@ import { PanelBottom } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { HealthStatus, HermesHealthStatus, OpenCodeHealthStatus } from "@/lib/chatApi";
 import type { AssistantMode } from "@/components/kokonutui/split-nav";
+import { LeviCompanion } from "@/components/personal/LeviCompanion";
 
 export interface IdeTelemetry {
   activeWorkspaceName: string | null;
@@ -34,7 +35,12 @@ export function StatusBar({
   const isDev = activeMode === "developer";
 
   return (
-    <footer className="flex h-[24px] shrink-0 select-none items-center justify-between border-t border-white/[0.06] bg-chrome px-3 font-mono text-[11px] text-muted-foreground">
+    <footer
+      className={cn(
+        "flex h-[24px] shrink-0 select-none items-center justify-between border-t border-white/[0.06] px-3 font-mono text-[11px] text-muted-foreground",
+        isDev ? "bg-[#0B0B0E]" : "bg-chrome"
+      )}
+    >
       <div className="flex items-center gap-3">
         <button
           type="button"
@@ -57,6 +63,14 @@ export function StatusBar({
           className="inline-flex items-center gap-1.5 transition-colors hover:text-foreground cursor-pointer"
           title="Click to inspect OpenCode server"
         >
+          {isDev && (
+            <LeviCompanion
+              variant="avatar"
+              size={14}
+              mode="developer"
+              state={openCodeOk ? "idle" : "offline"}
+            />
+          )}
           <span
             className={cn(
               "h-1.5 w-1.5 rounded-full",
