@@ -1,18 +1,15 @@
 "use client";
 
-/**
- * @author: @kokonutui
- * @description: AI Model Selector
- * @version: 1.0.0
- * @date: 2026-10-15
- * @license: MIT
- * @website: https://kokonutui.com
- * @github: https://github.com/kokonut-labs/kokonutui
- */
-
-import { ChevronDown, RefreshCw } from "lucide-react";
+import { ChevronDown, RefreshCw, Search, Star, X } from "lucide-react";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
-import { type ReactNode, useEffect, useId, useRef, useState } from "react";
+import {
+  type ReactNode,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { createPortal } from "react-dom";
 import { cn } from "@/lib/utils";
 
@@ -31,6 +28,16 @@ export interface ModelOption {
   /** Exact backend provider & model identifiers for API dispatch */
   providerID?: string;
   modelID?: string;
+  /** Provider display label for filtering/badges */
+  providerLabel?: string;
+  /** Real metadata from backend (never fabricated) */
+  contextWindow?: number | null;
+  available?: boolean;
+  unavailableReason?: string | null;
+  executionStatus?: string | null;
+  supportsTools?: boolean;
+  supportsReasoning?: boolean;
+  supportsStream?: boolean;
   /** A mark shown before the name. Claude models get the Claude mark. */
   icon?: ReactNode;
   /** Effort levels the model supports, lowest first. */
@@ -44,6 +51,14 @@ export interface ModelSelection {
   effort: string;
 }
 
+type CategoryId =
+  | "all"
+  | "recommended"
+  | "fast"
+  | "coding"
+  | "reasoning"
+  | "long_context";
+
 interface AIModelSelectorProps {
   models?: ModelOption[];
   /** Controlled selection. Pair with `onChange`. */
@@ -54,10 +69,24 @@ interface AIModelSelectorProps {
   compact?: boolean;
   onRefresh?: () => void;
   isRefreshing?: boolean;
+  /** Scope key for persisting recents independently per mode (defaults to "default") */
+  storageScope?: string;
   className?: string;
 }
 
 const EASE_OUT = [0.23, 1, 0.32, 1] as const;
+const FAVORITES_KEY = "leviathan_favorite_models";
+const RECENT_KEY_PREFIX = "leviathan_recent_models_";
+const MAX_RECENT = 5;
+
+const CATEGORIES: Array<{ id: CategoryId; label: string }> = [
+  { id: "all", label: "All" },
+  { id: "recommended", label: "Recommended" },
+  { id: "fast", label: "Fast" },
+  { id: "coding", label: "Coding" },
+  { id: "reasoning", label: "Reasoning" },
+  { id: "long_context", label: "Long Context" },
+];
 
 const LOW: EffortLevel = {
   id: "low",
@@ -74,70 +103,113 @@ const HIGH: EffortLevel = {
   label: "High",
   hint: "Thinks longer on hard problems. Slower, uses more tokens.",
 };
-const MAX: EffortLevel = {
-  id: "max",
-  label: "Max",
-  hint: "No limit on thinking. For the hardest tasks only.",
-};
 
 const DEMO_MODELS: ModelOption[] = [
   {
-    id: "opus",
-    name: "Claude Opus 5.5",
-    description: "Most capable, for complex work",
-    efforts: [LOW, MEDIUM, HIGH, MAX],
-    defaultEffort: "high",
-  },
-  {
-    id: "sonnet",
-    name: "Claude Sonnet 5.5",
-    description: "Fast and capable for everyday tasks",
+    id: "default",
+    name: "Default Model",
     efforts: [LOW, MEDIUM, HIGH],
-    defaultEffort: "medium",
-  },
-  {
-    id: "haiku",
-    name: "Claude Haiku 5.5",
-    description: "Fastest, for quick answers",
-    efforts: [LOW, MEDIUM],
-    defaultEffort: "low",
-  },
-  {
-    id: "gpt",
-    name: "GPT-5.6",
-    description: "Strong at agentic coding",
-    efforts: [
-      {
-        id: "minimal",
-        label: "Minimal",
-        hint: "Skips reasoning almost entirely. Lowest latency.",
-      },
-      LOW,
-      MEDIUM,
-      HIGH,
-    ],
     defaultEffort: "medium",
   },
 ];
 
-// Decorative: the mark sits next to the model name, which carries the label.
-const CLAUDE_MARK = (
-  <svg aria-hidden="true" fill="#D97757" viewBox="0 0 256 257">
-    <path d="m50.228 170.321 50.357-28.257.843-2.463-.843-1.361h-2.462l-8.426-.518-28.775-.778-24.952-1.037-24.175-1.296-6.092-1.297L0 125.796l.583-3.759 5.12-3.434 7.324.648 16.202 1.101 24.304 1.685 17.629 1.037 26.118 2.722h4.148l.583-1.685-1.426-1.037-1.101-1.037-25.147-17.045-27.22-18.017-14.258-10.37-7.713-5.25-3.888-4.925-1.685-10.758 7-7.713 9.397.649 2.398.648 9.527 7.323 20.35 15.75L94.817 91.9l3.889 3.24 1.555-1.102.195-.777-1.75-2.917-14.453-26.118-15.425-26.572-6.87-11.018-1.814-6.61c-.648-2.723-1.102-4.991-1.102-7.778l7.972-10.823L71.42 0 82.05 1.426l4.472 3.888 6.61 15.101 10.694 23.786 16.591 32.34 4.861 9.592 2.592 8.879.973 2.722h1.685v-1.556l1.36-18.211 2.528-22.36 2.463-28.776.843-8.1 4.018-9.722 7.971-5.25 6.222 2.981 5.12 7.324-.713 4.73-3.046 19.768-5.962 30.98-3.889 20.739h2.268l2.593-2.593 10.499-13.934 17.628-22.036 7.778-8.749 9.073-9.657 5.833-4.601h11.018l8.1 12.055-3.628 12.443-11.342 14.388-9.398 12.184-13.48 18.147-8.426 14.518.778 1.166 2.01-.194 30.46-6.481 16.462-2.982 19.637-3.37 8.88 4.148.971 4.213-3.5 8.62-20.998 5.184-24.628 4.926-36.682 8.685-.454.324.519.648 16.526 1.555 7.065.389h17.304l32.21 2.398 8.426 5.574 5.055 6.805-.843 5.184-12.962 6.611-17.498-4.148-40.83-9.721-14-3.5h-1.944v1.167l11.666 11.406 21.387 19.314 26.767 24.887 1.36 6.157-3.434 4.86-3.63-.518-23.526-17.693-9.073-7.972-20.545-17.304h-1.36v1.814l4.73 6.935 25.017 37.59 1.296 11.536-1.814 3.76-6.481 2.268-7.13-1.297-14.647-20.544-15.1-23.138-12.185-20.739-1.49.843-7.194 77.448-3.37 3.953-7.778 2.981-6.48-4.925-3.436-7.972 3.435-15.749 4.148-20.544 3.37-16.333 3.046-20.285 1.815-6.74-.13-.454-1.49.194-15.295 20.999-23.267 31.433-18.406 19.702-4.407 1.75-7.648-3.954.713-7.064 4.277-6.286 25.47-32.405 15.36-20.092 9.917-11.6-.065-1.686h-.583L44.07 198.125l-12.055 1.555-5.185-4.86.648-7.972 2.463-2.593 20.35-13.999-.064.065Z" />
-  </svg>
-);
+function readJsonArray(key: string): string[] {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((x): x is string => typeof x === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
 
-/** The model's mark: its own icon, the Claude mark, or its first letter. */
+function writeJsonArray(key: string, items: string[]) {
+  try {
+    localStorage.setItem(key, JSON.stringify(items));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+function inferProviderLabel(model: ModelOption): string {
+  if (model.providerLabel) return model.providerLabel;
+  const pid = (model.providerID || "").toLowerCase();
+  const grp = (model.group || "").toLowerCase();
+  const id = model.id.toLowerCase();
+  if (pid === "freellmapi" || grp.includes("freellmapi") || id.startsWith("freellmapi:")) {
+    return "FreeLLMAPI";
+  }
+  if (pid === "ollama" || grp.includes("ollama") || id.startsWith("ollama/")) {
+    return "Ollama";
+  }
+  if (pid === "opencode" || grp.includes("opencode") || id.startsWith("opencode:")) {
+    return "OpenCode";
+  }
+  return model.providerID || model.group || "Other";
+}
+
+function formatContext(ctx?: number | null): string | null {
+  if (!ctx || ctx <= 0) return null;
+  if (ctx >= 1_000_000) return `${Math.round(ctx / 1_000_000)}M`;
+  if (ctx >= 1000) return `${Math.round(ctx / 1000)}k`;
+  return String(ctx);
+}
+
+function matchesCategory(model: ModelOption, category: CategoryId): boolean {
+  if (category === "all") return true;
+  const hay = `${model.id} ${model.modelID || ""} ${model.name}`.toLowerCase();
+
+  switch (category) {
+    case "recommended":
+      return (
+        Boolean(model.description?.toLowerCase().includes("default")) ||
+        model.modelID === "auto" ||
+        model.modelID === "fusion" ||
+        (model.providerLabel === "FreeLLMAPI" &&
+          model.executionStatus === "ready" &&
+          Boolean(model.supportsTools))
+      );
+    case "fast":
+      return (
+        /\b(lite|mini|fast|e2b|3b|4b|8b|7b|small)\b/.test(hay) ||
+        hay.includes("flash-lite")
+      );
+    case "coding":
+      return (
+        Boolean(model.supportsTools) ||
+        /\b(code|coder|codestral|fim)\b/.test(hay)
+      );
+    case "reasoning":
+      return Boolean(model.supportsReasoning);
+    case "long_context":
+      return typeof model.contextWindow === "number" && model.contextWindow >= 128_000;
+    default:
+      return true;
+  }
+}
+
 function ModelMark({ model }: { model: ModelOption }) {
   if (model.icon) {
     return <>{model.icon}</>;
   }
-  if (model.name.startsWith("Claude")) {
-    return CLAUDE_MARK;
-  }
+  const provider = inferProviderLabel(model);
+  const bg =
+    provider === "FreeLLMAPI"
+      ? "bg-emerald-600/90 text-white"
+      : provider === "Ollama"
+        ? "bg-zinc-800 text-zinc-100 dark:bg-zinc-200 dark:text-zinc-900"
+        : "bg-indigo-600/90 text-white";
   return (
-    <span className="flex size-full items-center justify-center rounded-full bg-zinc-900 font-semibold text-[9px] text-white dark:bg-white dark:text-zinc-900">
-      {model.name.charAt(0)}
+    <span
+      className={cn(
+        "flex size-full items-center justify-center rounded-full font-semibold text-[9px]",
+        bg
+      )}
+    >
+      {model.name.charAt(0).toUpperCase()}
     </span>
   );
 }
@@ -148,10 +220,6 @@ const effortIndex = (model: ModelOption, effort: string) =>
     model.efforts.findIndex((level) => level.id === effort)
   );
 
-/**
- * The effort to keep when switching models: the same level if the new model
- * has it, otherwise the one at the same relative height on its track.
- */
 function carryEffort(from: ModelOption, to: ModelOption, effort: string) {
   if (to.efforts.some((level) => level.id === effort)) {
     return effort;
@@ -164,7 +232,6 @@ function carryEffort(from: ModelOption, to: ModelOption, effort: string) {
   return to.efforts[index]?.id ?? to.defaultEffort ?? to.efforts[0].id;
 }
 
-/** Rising bars that fill to the current effort, like a signal meter. */
 function EffortGlyph({ count, level }: { count: number; level: number }) {
   return (
     <span aria-hidden="true" className="flex h-3 items-end gap-[2px]">
@@ -176,11 +243,10 @@ function EffortGlyph({ count, level }: { count: number; level: number }) {
               ? "bg-orange-500 dark:bg-orange-400"
               : "bg-zinc-300 dark:bg-zinc-600"
           )}
-          // biome-ignore lint/suspicious/noArrayIndexKey: fixed bars, never reordered
+          // biome-ignore lint/suspicious/noArrayIndexKey: fixed bars
           key={i}
           style={{
             height: `${((i + 1) / count) * 100}%`,
-            // Bars fill bottom up and empty top down.
             transitionDelay: `${(i <= level ? i : count - 1 - i) * 30}ms`,
           }}
         />
@@ -189,10 +255,6 @@ function EffortGlyph({ count, level }: { count: number; level: number }) {
   );
 }
 
-/**
- * A detent track: drag the thumb, click a stop or use the arrow keys. The
- * thumb snaps from stop to stop while dragging, so every position is valid.
- */
 function EffortTrack({
   levels,
   value,
@@ -210,9 +272,7 @@ function EffortTrack({
 
   const indexAt = (clientX: number) => {
     const rect = trackRef.current?.getBoundingClientRect();
-    if (!rect) {
-      return value;
-    }
+    if (!rect) return value;
     const share = (clientX - rect.left) / rect.width;
     return Math.min(count - 1, Math.max(0, Math.floor(share * count)));
   };
@@ -239,13 +299,11 @@ function EffortTrack({
       aria-valuemin={0}
       aria-valuenow={value}
       aria-valuetext={levels[value]?.label}
-      className="h-8 cursor-pointer touch-none select-none rounded-full bg-zinc-100 p-0.5 outline-hidden focus-visible:ring-2 focus-visible:ring-zinc-400/50 dark:bg-white/5"
+      className="h-7 cursor-pointer touch-none select-none rounded-full bg-zinc-100 p-0.5 outline-hidden focus-visible:ring-2 focus-visible:ring-zinc-400/50 dark:bg-white/5"
       onKeyDown={onKeyDown}
       onLostPointerCapture={() => setDragging(false)}
       onPointerDown={(event) => {
-        if (event.button !== 0) {
-          return;
-        }
+        if (event.button !== 0) return;
         event.currentTarget.setPointerCapture(event.pointerId);
         setDragging(true);
         onChange(indexAt(event.clientX));
@@ -253,9 +311,7 @@ function EffortTrack({
       onPointerMove={(event) => {
         if (dragging) {
           const next = indexAt(event.clientX);
-          if (next !== value) {
-            onChange(next);
-          }
+          if (next !== value) onChange(next);
         }
       }}
       onPointerUp={() => setDragging(false)}
@@ -263,15 +319,12 @@ function EffortTrack({
       tabIndex={0}
     >
       <div className="relative flex h-full" ref={trackRef}>
-        {/* The thumb glides between stops, and resizes when a model has more
-          or fewer levels. */}
         <span
           aria-hidden="true"
           className={cn(
             "absolute inset-y-0 left-0 rounded-full bg-white shadow-[0_1px_2px_rgb(0_0_0/0.08)] ring-1 ring-black/5 transition-[translate,width] duration-250 ease-[cubic-bezier(0.23,1,0.32,1)] motion-reduce:transition-none dark:bg-zinc-700 dark:ring-white/10",
             dragging && "duration-150"
           )}
-          // Moved with translate, which skips layout, rather than left.
           style={{
             translate: `${value * 100}% 0`,
             width: `${100 / count}%`,
@@ -281,7 +334,7 @@ function EffortTrack({
           <span
             aria-hidden="true"
             className={cn(
-              "relative flex flex-1 items-center justify-center text-xs transition-colors duration-150",
+              "relative flex flex-1 items-center justify-center text-[11px] transition-colors duration-150",
               index === value
                 ? "font-medium text-zinc-900 dark:text-white"
                 : "text-zinc-500 dark:text-zinc-400"
@@ -305,9 +358,10 @@ export default function AIModelSelector({
   compact = false,
   onRefresh,
   isRefreshing = false,
+  storageScope = "default",
   className,
 }: AIModelSelectorProps) {
-  const first = models[0];
+  const first = models[0] ?? DEMO_MODELS[0];
   const [inner, setInner] = useState<ModelSelection>(
     defaultValue ?? {
       model: first.id,
@@ -318,8 +372,21 @@ export default function AIModelSelector({
   const model = models.find((item) => item.id === value.model) ?? first;
   const level = effortIndex(model, value.effort);
   const effort = model.efforts[level];
+  const activeProviderLabel = inferProviderLabel(model);
 
   const [open, setOpen] = useState(defaultOpen);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [selectedProvider, setSelectedProvider] = useState<string>("All");
+  const [selectedCategory, setSelectedCategory] = useState<CategoryId>("all");
+  const [showUnavailable, setShowUnavailable] = useState(false);
+
+  const [favorites, setFavorites] = useState<string[]>(() =>
+    readJsonArray(FAVORITES_KEY)
+  );
+  const [recents, setRecents] = useState<string[]>(() =>
+    readJsonArray(`${RECENT_KEY_PREFIX}${storageScope}`)
+  );
+
   const [menuPos, setMenuPos] = useState<{ bottom: number; left: number }>({
     bottom: 80,
     left: 16,
@@ -327,14 +394,33 @@ export default function AIModelSelector({
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
-  const optionRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const panelId = useId();
   const effortLabelId = useId();
+
+  const toggleFavorite = (id: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setFavorites((prev) => {
+      const next = prev.includes(id)
+        ? prev.filter((x) => x !== id)
+        : [id, ...prev];
+      writeJsonArray(FAVORITES_KEY, next);
+      return next;
+    });
+  };
 
   const commit = (next: ModelSelection) => {
     if (valueProp === undefined) {
       setInner(next);
     }
+    setRecents((prev) => {
+      const updated = [next.model, ...prev.filter((x) => x !== next.model)].slice(
+        0,
+        MAX_RECENT
+      );
+      writeJsonArray(`${RECENT_KEY_PREFIX}${storageScope}`, updated);
+      return updated;
+    });
     onChange?.(next);
   };
 
@@ -346,19 +432,18 @@ export default function AIModelSelector({
   };
 
   useEffect(() => {
-    if (!open) {
-      return;
-    }
+    if (!open) return;
     const updatePosition = () => {
       if (!triggerRef.current) return;
       const rect = triggerRef.current.getBoundingClientRect();
-      const maxLeft = Math.max(16, window.innerWidth - 336);
+      const maxLeft = Math.max(16, window.innerWidth - 396);
       setMenuPos({
-        bottom: window.innerHeight - rect.top + 10,
+        bottom: Math.max(12, window.innerHeight - rect.top + 10),
         left: Math.min(rect.left, maxLeft),
       });
     };
     updatePosition();
+    const t = setTimeout(() => searchInputRef.current?.focus(), 40);
 
     const onPointer = (event: PointerEvent) => {
       const target = event.target as Node;
@@ -371,8 +456,6 @@ export default function AIModelSelector({
     };
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
-        // Only pull focus back when it was in the panel; Escape pressed
-        // elsewhere on the page just closes it.
         if (
           rootRef.current?.contains(document.activeElement) ||
           panelRef.current?.contains(document.activeElement)
@@ -386,22 +469,155 @@ export default function AIModelSelector({
     document.addEventListener("pointerdown", onPointer);
     document.addEventListener("keydown", onKey);
     return () => {
+      clearTimeout(t);
       window.removeEventListener("resize", updatePosition);
       document.removeEventListener("pointerdown", onPointer);
       document.removeEventListener("keydown", onKey);
     };
   }, [open]);
 
-  // Up and Down move through the models, like a radio group.
-  const onOptionKey = (event: React.KeyboardEvent, index: number) => {
-    const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
-    if (step === undefined) {
-      return;
+  const providerList = useMemo(() => {
+    const order = ["FreeLLMAPI", "Ollama", "OpenCode"];
+    const found = new Set<string>();
+    for (const m of models) {
+      found.add(inferProviderLabel(m));
     }
-    event.preventDefault();
-    const next = (index + step + models.length) % models.length;
-    optionRefs.current[next]?.focus();
-    pickModel(models[next]);
+    const sorted = Array.from(found).sort((a, b) => {
+      const ia = order.indexOf(a);
+      const ib = order.indexOf(b);
+      if (ia !== -1 && ib !== -1) return ia - ib;
+      if (ia !== -1) return -1;
+      if (ib !== -1) return 1;
+      return a.localeCompare(b);
+    });
+    return ["All", ...sorted];
+  }, [models]);
+
+  const unavailableCount = useMemo(
+    () => models.filter((m) => m.available === false).length,
+    [models]
+  );
+
+  const filteredModels = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return models.filter((m) => {
+      if (!showUnavailable && m.available === false) return false;
+      if (selectedProvider !== "All" && inferProviderLabel(m) !== selectedProvider) {
+        return false;
+      }
+      if (!matchesCategory(m, selectedCategory)) return false;
+      if (q) {
+        const hay = `${m.name} ${m.id} ${m.modelID || ""} ${inferProviderLabel(m)} ${m.description || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [models, searchQuery, selectedProvider, selectedCategory, showUnavailable]);
+
+  const { pinnedItems, recentItems, mainItems } = useMemo(() => {
+    const hasActiveSearch = Boolean(searchQuery.trim());
+    const favSet = new Set(favorites);
+    const pinned = filteredModels.filter((m) => favSet.has(m.id));
+    const recent = hasActiveSearch
+      ? []
+      : recents
+          .map((id) => filteredModels.find((m) => m.id === id))
+          .filter((m): m is ModelOption => Boolean(m) && !favSet.has(m!.id));
+    const recentSet = new Set(recent.map((m) => m.id));
+    const main = filteredModels.filter(
+      (m) => !favSet.has(m.id) && !recentSet.has(m.id)
+    );
+    return { pinnedItems: pinned, recentItems: recent, mainItems: main };
+  }, [filteredModels, favorites, recents, searchQuery]);
+
+  const renderRow = (option: ModelOption) => {
+    const selected = option.id === model.id;
+    const isFav = favorites.includes(option.id);
+    const prov = inferProviderLabel(option);
+    const ctx = formatContext(option.contextWindow);
+    const isUnavail = option.available === false;
+    const rawId = option.modelID || option.id;
+
+    return (
+      <div
+        key={option.id}
+        className={cn(
+          "group flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors duration-100",
+          selected
+            ? "bg-zinc-100 dark:bg-white/[0.08]"
+            : "hover:bg-zinc-100/80 dark:hover:bg-white/[0.04]",
+          isUnavail && "opacity-55"
+        )}
+      >
+        <button
+          aria-checked={selected}
+          className="flex min-w-0 flex-1 items-start gap-2.5 text-left outline-hidden cursor-pointer"
+          onClick={() => pickModel(option)}
+          role="radio"
+          type="button"
+        >
+          <span className="mt-0.5 flex size-4 shrink-0 items-center justify-center [&>*]:size-3.5">
+            <ModelMark model={option} />
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="flex items-center gap-1.5">
+              <span className="truncate text-[12.5px] font-medium text-zinc-900 dark:text-zinc-100">
+                {option.name}
+              </span>
+              <span className="shrink-0 rounded bg-zinc-200/70 px-1 py-0.2 text-[9.5px] font-medium text-zinc-600 dark:bg-white/[0.08] dark:text-zinc-400">
+                {prov}
+              </span>
+            </span>
+            <span className="flex items-center gap-1.5 text-[10.5px] text-zinc-500 dark:text-zinc-400">
+              <span className="truncate font-mono">{rawId}</span>
+              {ctx && <span className="shrink-0">· {ctx}</span>}
+              {option.supportsTools && <span className="shrink-0">· tools</span>}
+              {option.supportsReasoning && (
+                <span className="shrink-0">· reasoning</span>
+              )}
+              {option.executionStatus && option.executionStatus !== "ready" && (
+                <span className="shrink-0 text-amber-500">
+                  · {option.executionStatus}
+                </span>
+              )}
+              {isUnavail && option.unavailableReason && (
+                <span className="shrink-0 text-amber-500">
+                  · {option.unavailableReason}
+                </span>
+              )}
+            </span>
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={(e) => toggleFavorite(option.id, e)}
+          title={isFav ? "Unpin model" : "Pin model"}
+          className={cn(
+            "flex size-6 shrink-0 items-center justify-center rounded-md transition-colors cursor-pointer",
+            isFav
+              ? "text-amber-500 hover:bg-amber-500/10"
+              : "text-zinc-400 opacity-0 group-hover:opacity-100 hover:bg-black/5 hover:text-zinc-600 dark:hover:bg-white/10 dark:hover:text-zinc-200"
+          )}
+        >
+          <Star className={cn("size-3", isFav && "fill-current")} />
+        </button>
+
+        {selected && (
+          <span className="flex size-4 shrink-0 items-center justify-center text-emerald-500">
+            <svg aria-hidden="true" className="size-3.5" fill="none" viewBox="0 0 16 16">
+              <path
+                d="M3.5 8.5 6.5 11.5 12.5 4.5"
+                stroke="currentColor"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                strokeWidth={1.9}
+              />
+            </svg>
+          </span>
+        )}
+      </div>
+    );
   };
 
   return (
@@ -419,7 +635,7 @@ export default function AIModelSelector({
           <button
             aria-controls={panelId}
             aria-expanded={open}
-            aria-label={`Model: ${model.name}, ${effort?.label} effort. Change`}
+            aria-label={`Model: ${model.name} (${activeProviderLabel}), ${effort?.label} effort. Change`}
             className={cn(
               compact
                 ? "flex h-7 items-center gap-1.5 rounded-lg bg-transparent px-2 py-1 text-[11.5px] text-zinc-400 outline-hidden transition-colors duration-150 hover:bg-white/[0.06] hover:text-zinc-200 whitespace-nowrap cursor-pointer"
@@ -434,8 +650,11 @@ export default function AIModelSelector({
             <span className="flex size-3.5 shrink-0 items-center justify-center [&_svg]:size-3.5">
               <ModelMark model={model} />
             </span>
-            <span className={cn(compact ? "font-normal" : "font-medium")}>
+            <span className={cn("max-w-[180px] truncate", compact ? "font-normal" : "font-medium")}>
               {model.name}
+            </span>
+            <span className="hidden sm:inline text-[10px] text-zinc-500">
+              {activeProviderLabel}
             </span>
             {!compact && (
               <span className="flex items-center gap-1.5 text-zinc-500 dark:text-zinc-400">
@@ -451,7 +670,7 @@ export default function AIModelSelector({
               )}
             />
           </button>
-          {/* Rendered via Portal with z-[100] so it never clips inside composer */}
+
           {typeof document !== "undefined" &&
             createPortal(
               <AnimatePresence>
@@ -460,155 +679,189 @@ export default function AIModelSelector({
                     ref={panelRef}
                     animate={{ opacity: 1, scale: 1, y: 0 }}
                     style={{ bottom: menuPos.bottom, left: menuPos.left }}
-                    className="fixed z-[100] w-80 max-w-[calc(100vw-2rem)] origin-bottom-left rounded-2xl bg-white p-1 shadow-[0_8px_24px_-8px_rgb(0_0_0/0.18)] ring-1 ring-black/10 dark:bg-zinc-900 dark:ring-white/10"
+                    className="fixed z-[100] w-[380px] max-w-[calc(100vw-2rem)] origin-bottom-left rounded-xl bg-white p-2 shadow-[0_12px_32px_-8px_rgb(0_0_0/0.28)] ring-1 ring-black/10 dark:bg-zinc-900 dark:ring-white/10"
                     exit={{
                       opacity: 0,
-                      scale: 0.97,
+                      scale: 0.98,
                       y: 4,
                       transition: { duration: 0.12, ease: EASE_OUT },
                     }}
                     id={panelId}
-                    initial={{ opacity: 0, scale: 0.97, y: 4 }}
-                    transition={{ duration: 0.16, ease: EASE_OUT }}
+                    initial={{ opacity: 0, scale: 0.98, y: 4 }}
+                    transition={{ duration: 0.15, ease: EASE_OUT }}
                   >
-                <div
-                  aria-label="Model"
-                  role="radiogroup"
-                  className="max-h-[260px] overflow-y-auto"
-                >
-                  {onRefresh && (
-                    <div className="flex items-center justify-between px-2.5 py-1 text-[10px] font-medium uppercase tracking-wider text-zinc-500">
-                      <span>Available Models</span>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onRefresh();
-                        }}
-                        disabled={isRefreshing}
-                        title="Sync OpenCode models"
-                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200 cursor-pointer"
-                      >
-                        <RefreshCw
-                          className={cn(
-                            "size-2.5",
-                            isRefreshing && "animate-spin"
-                          )}
+                    {/* Search + Refresh */}
+                    <div className="flex items-center gap-1.5 border-b border-zinc-100 pb-2 dark:border-white/10">
+                      <div className="relative flex-1">
+                        <Search className="pointer-events-none absolute left-2 top-1/2 size-3.5 -translate-y-1/2 text-zinc-400" />
+                        <input
+                          ref={searchInputRef}
+                          type="text"
+                          value={searchQuery}
+                          onChange={(e) => setSearchQuery(e.target.value)}
+                          placeholder="Search model name or ID..."
+                          className="h-7 w-full rounded-lg bg-zinc-100 pl-7 pr-6 text-xs text-zinc-900 placeholder:text-zinc-400 outline-hidden focus:ring-1 focus:ring-zinc-400/50 dark:bg-white/[0.06] dark:text-zinc-100"
                         />
-                        <span>Sync</span>
-                      </button>
-                    </div>
-                  )}
-                  {models.map((option, index) => {
-                    const selected = option.id === model.id;
-                    const prevGroup =
-                      index > 0 ? models[index - 1].group : undefined;
-                    const showGroupHeader = Boolean(
-                      option.group && option.group !== prevGroup
-                    );
-                    return (
-                      <div key={option.id}>
-                        {showGroupHeader && (
-                          <div className="mt-1 px-2.5 py-1 text-[10px] font-medium uppercase tracking-wider text-zinc-400">
-                            {option.group}
-                          </div>
+                        {searchQuery && (
+                          <button
+                            type="button"
+                            onClick={() => setSearchQuery("")}
+                            className="absolute right-1.5 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-200 cursor-pointer"
+                            aria-label="Clear search"
+                          >
+                            <X className="size-3" />
+                          </button>
                         )}
-                      <button
-                        aria-checked={selected}
-                        className="flex w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left outline-hidden transition-colors duration-150 hover:bg-zinc-100 focus-visible:bg-zinc-100 dark:focus-visible:bg-white/5 dark:hover:bg-white/5"
-                        onClick={() => pickModel(option)}
-                        onKeyDown={(event) => onOptionKey(event, index)}
-                        ref={(node) => {
-                          optionRefs.current[index] = node;
-                        }}
-                        role="radio"
-                        tabIndex={selected ? 0 : -1}
-                        type="button"
-                      >
-                        <span className="flex size-4 shrink-0 items-center justify-center self-start pt-1 [&>*]:size-3.5">
-                          <ModelMark model={option} />
-                        </span>
-                        <span className="min-w-0 flex-1">
-                          <span className="block text-sm text-zinc-900 dark:text-zinc-100">
-                            {option.name}
-                          </span>
-                          {option.description && (
-                            <span className="block truncate text-xs text-zinc-500 dark:text-zinc-400">
-                              {option.description}
-                            </span>
-                          )}
-                        </span>
-                        <span className="flex size-4 shrink-0 items-center justify-center">
-                          {selected && (
-                            <svg
-                              aria-hidden="true"
-                              className="size-4 text-zinc-900 dark:text-zinc-100"
-                              fill="none"
-                              viewBox="0 0 16 16"
-                            >
-                              <motion.path
-                                animate={{ pathLength: 1 }}
-                                d="M3.5 8.5 6.5 11.5 12.5 4.5"
-                                initial={{ pathLength: 0 }}
-                                stroke="currentColor"
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                                strokeWidth={1.75}
-                                transition={{ duration: 0.22, ease: EASE_OUT }}
-                              />
-                            </svg>
-                          )}
-                        </span>
-                      </button>
                       </div>
-                    );
-                  })}
-                </div>
+                      {onRefresh && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onRefresh();
+                          }}
+                          disabled={isRefreshing}
+                          title="Sync models"
+                          className="flex h-7 shrink-0 items-center gap-1 rounded-lg bg-zinc-100 px-2 text-[11px] font-medium text-zinc-600 hover:bg-zinc-200 dark:bg-white/[0.06] dark:text-zinc-300 dark:hover:bg-white/10 cursor-pointer"
+                        >
+                          <RefreshCw
+                            className={cn("size-3", isRefreshing && "animate-spin")}
+                          />
+                          <span>Sync</span>
+                        </button>
+                      )}
+                    </div>
 
-                <div className="mx-1.5 my-1 border-zinc-100 border-t dark:border-white/10" />
+                    {/* Provider Tabs */}
+                    <div className="mt-2 flex flex-wrap items-center gap-1">
+                      {providerList.map((prov) => {
+                        const active = selectedProvider === prov;
+                        return (
+                          <button
+                            key={prov}
+                            type="button"
+                            onClick={() => setSelectedProvider(prov)}
+                            className={cn(
+                              "rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer",
+                              active
+                                ? "bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900"
+                                : "text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800 dark:text-zinc-400 dark:hover:bg-white/[0.06] dark:hover:text-zinc-200"
+                            )}
+                          >
+                            {prov}
+                          </button>
+                        );
+                      })}
+                    </div>
 
-                <div className="px-1.5 pt-1.5 pb-2">
-                  <div className="mb-2 flex items-baseline justify-between">
-                    <p
-                      className="font-medium text-xs text-zinc-900 dark:text-zinc-100"
-                      id={effortLabelId}
+                    {/* Category Pills */}
+                    <div className="mt-1.5 flex items-center gap-1 overflow-x-auto pb-1">
+                      {CATEGORIES.map((cat) => {
+                        const active = selectedCategory === cat.id;
+                        return (
+                          <button
+                            key={cat.id}
+                            type="button"
+                            onClick={() => setSelectedCategory(cat.id)}
+                            className={cn(
+                              "shrink-0 rounded-full border px-2 py-0.5 text-[10px] transition-colors cursor-pointer",
+                              active
+                                ? "border-zinc-400 bg-zinc-100 font-medium text-zinc-900 dark:border-white/25 dark:bg-white/10 dark:text-white"
+                                : "border-transparent text-zinc-500 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-white/[0.05]"
+                            )}
+                          >
+                            {cat.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {/* Model List */}
+                    <div
+                      aria-label="Model"
+                      role="radiogroup"
+                      className="mt-1 max-h-[290px] overflow-y-auto pr-0.5"
                     >
-                      Effort
-                    </p>
-                    <p className="text-[11px] text-zinc-400 dark:text-zinc-500 [@media(hover:none)]:hidden">
-                      ← → to adjust
-                    </p>
-                  </div>
-                  <EffortTrack
-                    labelId={effortLabelId}
-                    levels={model.efforts}
-                    onChange={(index) =>
-                      commit({
-                        model: model.id,
-                        effort: model.efforts[index].id,
-                      })
-                    }
-                    value={level}
-                  />
-                  {/* Fixed height so the panel doesn't jump as hints change. */}
-                  <div className="relative mt-2 h-8">
-                    <AnimatePresence initial={false} mode="popLayout">
-                      <motion.p
-                        animate={{ opacity: 1, filter: "blur(0px)" }}
-                        className="absolute inset-x-0 top-0 text-xs text-zinc-500 leading-4 dark:text-zinc-400"
-                        exit={{ opacity: 0, filter: "blur(2px)" }}
-                        initial={{ opacity: 0, filter: "blur(2px)" }}
-                        key={`${model.id}-${effort?.id}`}
-                        transition={{ duration: 0.15, ease: EASE_OUT }}
-                      >
-                        {effort?.hint}
-                      </motion.p>
-                    </AnimatePresence>
-                  </div>
-                </div>
-              </motion.div>
-            )}
-          </AnimatePresence>,
+                      {pinnedItems.length > 0 && (
+                        <div className="mb-1">
+                          <div className="px-2 py-1 text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+                            Pinned
+                          </div>
+                          {pinnedItems.map(renderRow)}
+                        </div>
+                      )}
+
+                      {recentItems.length > 0 && (
+                        <div className="mb-1">
+                          <div className="px-2 py-1 text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+                            Recent
+                          </div>
+                          {recentItems.map(renderRow)}
+                        </div>
+                      )}
+
+                      {mainItems.length > 0 && (
+                        <div>
+                          {(pinnedItems.length > 0 || recentItems.length > 0) && (
+                            <div className="px-2 py-1 text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+                              Models
+                            </div>
+                          )}
+                          {mainItems.map(renderRow)}
+                        </div>
+                      )}
+
+                      {filteredModels.length === 0 && (
+                        <div className="px-3 py-6 text-center text-xs text-zinc-500">
+                          No models match the current filter.
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Availability toggle & count */}
+                    <div className="mt-1.5 flex items-center justify-between border-t border-zinc-100 pt-1.5 text-[10.5px] text-zinc-500 dark:border-white/10">
+                      <span>{filteredModels.length} shown</span>
+                      {unavailableCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setShowUnavailable((v) => !v)}
+                          className="text-zinc-500 hover:text-zinc-200 underline-offset-2 hover:underline cursor-pointer"
+                        >
+                          {showUnavailable
+                            ? "Hide unavailable"
+                            : `Show unavailable (${unavailableCount})`}
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Effort Track */}
+                    <div className="mt-1.5 border-t border-zinc-100 pt-2 dark:border-white/10">
+                      <div className="mb-1.5 flex items-baseline justify-between">
+                        <p
+                          className="font-medium text-[11px] text-zinc-900 dark:text-zinc-100"
+                          id={effortLabelId}
+                        >
+                          Effort
+                        </p>
+                        <p className="text-[10px] text-zinc-400 dark:text-zinc-500">
+                          {effort?.hint}
+                        </p>
+                      </div>
+                      <EffortTrack
+                        labelId={effortLabelId}
+                        levels={model.efforts}
+                        onChange={(index) =>
+                          commit({
+                            model: model.id,
+                            effort: model.efforts[index].id,
+                          })
+                        }
+                        value={level}
+                      />
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>,
               document.body
             )}
         </div>

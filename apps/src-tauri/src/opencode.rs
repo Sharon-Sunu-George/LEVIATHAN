@@ -417,6 +417,7 @@ impl OpenCodeManager {
         enriched_path: &str,
         password: &str,
         with_port_flags: bool,
+        freellmapi_env: Option<&crate::freellmapi::FreeLLMOpenCodeEnv>,
     ) -> Result<Child, String> {
         #[cfg(windows)]
         let mut cmd = {
@@ -454,6 +455,11 @@ impl OpenCodeManager {
             .env("OPENCODE_SERVER_USERNAME", "opencode")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+
+        if let Some(fl) = freellmapi_env {
+            cmd.env("FREELLMAPI_API_KEY", &fl.api_key)
+                .env("OPENCODE_CONFIG_CONTENT", &fl.config_content);
+        }
 
         cmd.spawn().map_err(|e| {
             format!(
@@ -609,6 +615,7 @@ impl OpenCodeManager {
             .unwrap_or_else(|| PathBuf::from("."));
 
         let enriched_path = Self::build_enriched_path();
+        let freellmapi_env = crate::freellmapi::build_opencode_env().await;
 
         // 6. Spawn with --port/--hostname, with automatic fallback to bare `serve` if unrecognized flag
         let mut with_port_flags = true;
@@ -621,6 +628,7 @@ impl OpenCodeManager {
                 &enriched_path,
                 &new_password,
                 with_port_flags,
+                freellmapi_env.as_ref(),
             ) {
                 Ok(c) => c,
                 Err(e) => {

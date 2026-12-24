@@ -1,5 +1,6 @@
 mod backend;
 mod commands;
+mod freellmapi;
 mod fs_commands;
 mod opencode;
 mod opencode_client;
@@ -37,6 +38,7 @@ pub fn run() {
             commands::check_hermes_health,
             commands::list_hermes_models,
             commands::start_hermes_gateway,
+            commands::list_freellmapi_models,
             commands::list_developer_sessions,
             commands::create_developer_session,
             commands::get_developer_session,

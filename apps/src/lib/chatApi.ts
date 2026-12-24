@@ -485,3 +485,36 @@ export async function startHermesGateway(): Promise<HermesHealthStatus> {
   return await invoke<HermesHealthStatus>("start_hermes_gateway");
 }
 
+// -------------------------------------------------------------
+// FreeLLMAPI Provider Bridge (DPAPI-backed via FastAPI Brain)
+// -------------------------------------------------------------
+
+export interface FreeLLMAPIModelItem {
+  id: string;
+  name: string;
+  context_window?: number | null;
+  available: boolean;
+  unavailable_reason?: string | null;
+  execution_status?: string | null;
+  supports_tools: boolean;
+  supports_stream: boolean;
+  supports_reasoning: boolean;
+  supported_parameters: string[];
+}
+
+export interface FreeLLMAPIModelsResponse {
+  available: boolean;
+  configured: boolean;
+  base_url: string;
+  models: FreeLLMAPIModelItem[];
+  error?: string | null;
+}
+
+export async function listFreeLLMAPIModels(
+  availableOnly: boolean = true
+): Promise<FreeLLMAPIModelsResponse> {
+  return await invoke<FreeLLMAPIModelsResponse>("list_freellmapi_models", {
+    availableOnly,
+  });
+}
+

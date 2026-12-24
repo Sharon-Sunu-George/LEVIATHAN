@@ -51,6 +51,7 @@ import {
   deleteConversation,
   listOllamaInstalledModels,
   listOpenCodeModels,
+  listFreeLLMAPIModels,
   createDeveloperSession,
   streamDeveloperPrompt,
 } from "@/lib/chatApi";
@@ -234,13 +235,15 @@ export function ChatContainer({
   const [availableModels, setAvailableModels] =
     useState<KokonutModelOption[]>(PERSONAL_MODELS);
   const [isRefreshingModels, setIsRefreshingModels] = useState(false);
+  const hasLoadedFreeLlmRef = useRef(false);
 
   const syncOllamaModels = useCallback(async () => {
     setIsRefreshingModels(true);
     try {
-      const [ollamaRes, ocRes] = await Promise.allSettled([
+      const [ollamaRes, ocRes, freeRes] = await Promise.allSettled([
         listOllamaInstalledModels(),
         listOpenCodeModels(),
+        listFreeLLMAPIModels(false),
       ]);
       const merged: KokonutModelOption[] = [...PERSONAL_MODELS];
 
@@ -254,6 +257,51 @@ export function ChatContainer({
                 ? "Ollama · Cloud"
                 : "Local Ollama",
               group: "Local · Ollama",
+              providerLabel: "Ollama",
+              modelID: modelId,
+              available: true,
+              efforts: [
+                { id: "low", label: "Fast", hint: "Concise direct answers." },
+                { id: "medium", label: "Balanced", hint: "Default reasoning depth." },
+                { id: "high", label: "Deep", hint: "Extended chain-of-thought." },
+              ],
+              defaultEffort: "medium",
+            });
+          }
+        }
+      }
+
+      if (
+        freeRes.status === "fulfilled" &&
+        freeRes.value?.available &&
+        freeRes.value.models?.length
+      ) {
+        hasLoadedFreeLlmRef.current = true;
+        console.info(
+          "[LEVIATHAN][Personal] FreeLLMAPI loaded:",
+          freeRes.value.models.length,
+          "models (",
+          freeRes.value.models.filter((m) => m.available).length,
+          "available)"
+        );
+        for (const m of freeRes.value.models) {
+          const freeId = `freellmapi:${m.id}`;
+          if (!merged.some((x) => x.id === freeId)) {
+            merged.push({
+              id: freeId,
+              name: m.name,
+              description: "FreeLLMAPI",
+              group: "FreeLLMAPI",
+              providerID: "freellmapi",
+              providerLabel: "FreeLLMAPI",
+              modelID: m.id,
+              contextWindow: m.context_window,
+              available: m.available,
+              unavailableReason: m.unavailable_reason,
+              executionStatus: m.execution_status,
+              supportsTools: m.supports_tools,
+              supportsReasoning: m.supports_reasoning,
+              supportsStream: m.supports_stream,
               efforts: [
                 { id: "low", label: "Fast", hint: "Concise direct answers." },
                 { id: "medium", label: "Balanced", hint: "Default reasoning depth." },
@@ -267,7 +315,7 @@ export function ChatContainer({
 
       if (ocRes.status === "fulfilled" && ocRes.value?.length) {
         for (const m of ocRes.value) {
-          if (m.is_local) continue;
+          if (m.is_local || m.provider_id.toLowerCase() === "freellmapi") continue;
           const ocId = `opencode:${m.provider_id}/${m.model_id}`;
           if (!merged.some((x) => x.id === ocId)) {
             merged.push({
@@ -319,6 +367,13 @@ export function ChatContainer({
   } | null>({ expr: "happy" });
   const reactionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [health, setHealth] = useState<HealthStatus | null>(null);
+
+  // Re-sync once Brain finishes booting so FreeLLMAPI models appear without manual refresh
+  useEffect(() => {
+    if (health?.healthy && !hasLoadedFreeLlmRef.current) {
+      syncOllamaModels();
+    }
+  }, [health?.healthy, syncOllamaModels]);
 
   const triggerReaction = useCallback(
     (expr: LeviExpression, sticky = false) => {

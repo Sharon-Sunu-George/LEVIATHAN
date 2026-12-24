@@ -923,3 +923,57 @@ pub async fn start_hermes_gateway(state: State<'_, AppState>) -> Result<HermesHe
         .map_err(|e| format!("Failed to parse Hermes start response: {}", e))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FreeLLMAPIModelItem {
+    pub id: String,
+    pub name: String,
+    pub context_window: Option<u64>,
+    pub available: bool,
+    pub unavailable_reason: Option<String>,
+    pub execution_status: Option<String>,
+    pub supports_tools: bool,
+    pub supports_stream: bool,
+    pub supports_reasoning: bool,
+    pub supported_parameters: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FreeLLMAPIModelsResponse {
+    pub available: bool,
+    pub configured: bool,
+    pub base_url: String,
+    pub models: Vec<FreeLLMAPIModelItem>,
+    pub error: Option<String>,
+}
+
+/// Query available FreeLLMAPI models and capabilities via FastAPI Brain (:8000/freellmapi/models).
+#[tauri::command]
+pub async fn list_freellmapi_models(
+    available_only: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<FreeLLMAPIModelsResponse, String> {
+    let token = get_auth_token(&state).await?;
+    let client = reqwest::Client::new();
+    let url = format!(
+        "http://127.0.0.1:8000/freellmapi/models?available_only={}",
+        available_only.unwrap_or(true)
+    );
+
+    let resp = client
+        .get(&url)
+        .header("Authorization", format!("Bearer {}", token))
+        .send()
+        .await
+        .map_err(|e| format!("Failed to reach Brain /freellmapi/models: {}", e))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let err_body = resp.text().await.unwrap_or_default();
+        return Err(format!("FreeLLMAPI models error (HTTP {}): {}", status, err_body));
+    }
+
+    resp.json::<FreeLLMAPIModelsResponse>()
+        .await
+        .map_err(|e| format!("Failed to parse FreeLLMAPI models response: {}", e))
+}
+
