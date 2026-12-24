@@ -499,35 +499,70 @@ class HermesClient:
                 error="Cannot start: enable API_SERVER_ENABLED=true and set a >=16-char API_SERVER_KEY in Hermes .env first.",
             )
 
-        exe = self._locate_hermes_exe()
-        if exe is None:
-            return HermesHealthResponse(
-                available=False,
-                configured=True,
-                reachable=False,
-                hostname=conn["host"],
-                port=conn["port"],
-                error_code="binary_not_found",
-                error="hermes executable not found in Hermes home.",
+        if sys.platform == "win32":
+            # On Windows, launch via Task Scheduler so Hermes_Gateway runs outside any Job Object
+            try:
+                proc = await asyncio.to_thread(
+                    subprocess.run,
+                    ["schtasks", "/Run", "/TN", "Hermes_Gateway"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    creationflags=0x08000000,  # CREATE_NO_WINDOW
+                )
+            except Exception as exc:
+                return HermesHealthResponse(
+                    available=False,
+                    configured=True,
+                    reachable=False,
+                    hostname=conn["host"],
+                    port=conn["port"],
+                    error_code="gateway_start_failed",
+                    error=f"Failed to invoke Hermes_Gateway Scheduled Task: {type(exc).__name__}",
+                )
+
+            if proc.returncode != 0:
+                return HermesHealthResponse(
+                    available=False,
+                    configured=True,
+                    reachable=False,
+                    hostname=conn["host"],
+                    port=conn["port"],
+                    error_code="gateway_start_failed",
+                    error="Hermes_Gateway Scheduled Task could not be started.",
+                )
+        else:
+            exe = self._locate_hermes_exe()
+            if exe is None:
+                return HermesHealthResponse(
+                    available=False,
+                    configured=True,
+                    reachable=False,
+                    hostname=conn["host"],
+                    port=conn["port"],
+                    error_code="binary_not_found",
+                    error="hermes executable not found in Hermes home.",
+                )
+
+            subprocess.Popen(
+                [str(exe), "gateway", "start"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
             )
 
-        kwargs: dict[str, Any] = {
-            "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.DEVNULL,
-            "stdin": subprocess.DEVNULL,
-        }
-        if sys.platform == "win32":
-            kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
-
-        subprocess.Popen([str(exe), "gateway", "start"], **kwargs)
-
-        for _ in range(16):
+        # Never report success merely because schtasks/spawn succeeded: verify actual API listener
+        for _ in range(20):
             await asyncio.sleep(0.5)
             status = await self.check_health()
             if status.available:
                 return status
 
-        return await self.check_health()
+        final_status = await self.check_health()
+        if not final_status.available and not final_status.error_code:
+            final_status.error_code = "gateway_start_timeout"
+            final_status.error = "Hermes Gateway did not become reachable within 10 seconds."
+        return final_status
 
 
 hermes_client = HermesClient()

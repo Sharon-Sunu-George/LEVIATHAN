@@ -200,6 +200,67 @@ def run_tests():
             openai_prov = next(p for p in m_data["providers"] if p["id"] == "openai-api")
             assert openai_prov["models"][0]["cost_tier"] == "cloud_metered"
     print("PASS: Hermes health, model classification, and secret isolation verified.")
+
+    print("[TEST 4] Windows Scheduled Task startup path (mocked schtasks + readiness)...")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_home = Path(tmpdir)
+        (tmp_home / ".env").write_text(
+            f"API_SERVER_ENABLED=true\nAPI_SERVER_KEY={SECRET_TEST_KEY}\n",
+            encoding="utf-8",
+        )
+        test_hc = hc.HermesClient(hermes_home=tmp_home)
+
+        class _ProcResult:
+            def __init__(self, rc: int):
+                self.returncode = rc
+
+        async def _noop_sleep(_):
+            return None
+
+        # 4a: schtasks fails -> returns gateway_start_failed without reporting success
+        with (
+            patch("api.routes.hermes.hermes_client", test_hc),
+            patch("core.hermes_client.sys.platform", "win32"),
+            patch.object(test_hc, "check_health", side_effect=[
+                hc.HermesHealthResponse(available=False, configured=True, error_code="gateway_unreachable"),
+            ]),
+            patch("core.hermes_client.subprocess.run", return_value=_ProcResult(1)),
+        ):
+            r = client.post("/hermes/gateway/start", headers=auth_headers)
+            assert r.status_code == 200
+            assert r.json()["available"] is False
+            assert r.json()["error_code"] == "gateway_start_failed"
+
+        # 4b: schtasks succeeds + readiness succeeds -> returns available=True
+        with (
+            patch("api.routes.hermes.hermes_client", test_hc),
+            patch("core.hermes_client.sys.platform", "win32"),
+            patch("core.hermes_client.asyncio.sleep", side_effect=_noop_sleep),
+            patch("core.hermes_client.subprocess.run", return_value=_ProcResult(0)),
+            patch.object(test_hc, "check_health", side_effect=[
+                hc.HermesHealthResponse(available=False, configured=True, error_code="gateway_unreachable"),
+                hc.HermesHealthResponse(available=False, configured=True, error_code="gateway_unreachable"),
+                hc.HermesHealthResponse(available=True, configured=True, reachable=True, authenticated=True, version="0.23.3"),
+            ]),
+        ):
+            r = client.post("/hermes/gateway/start", headers=auth_headers)
+            assert r.status_code == 200
+            assert r.json()["available"] is True
+            assert r.json()["version"] == "0.23.3"
+
+        # 4c: schtasks succeeds + readiness times out -> returns available=False
+        offline_resp = hc.HermesHealthResponse(available=False, configured=True, error_code="gateway_unreachable")
+        with (
+            patch("api.routes.hermes.hermes_client", test_hc),
+            patch("core.hermes_client.sys.platform", "win32"),
+            patch("core.hermes_client.asyncio.sleep", side_effect=_noop_sleep),
+            patch("core.hermes_client.subprocess.run", return_value=_ProcResult(0)),
+            patch.object(test_hc, "check_health", return_value=offline_resp),
+        ):
+            r = client.post("/hermes/gateway/start", headers=auth_headers)
+            assert r.status_code == 200
+            assert r.json()["available"] is False
+    print("PASS: Windows Scheduled Task startup & readiness checks verified.")
     print("\nALL PHASE 1 HERMES TESTS PASSED.")
 
 
